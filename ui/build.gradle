@@ -1,0 +1,60 @@
+plugins {
+    id 'base'
+    id "com.github.node-gradle.node" version "7.1.0"
+}
+
+group 'cn.litx.storagemigrator.ui'
+
+tasks.register('pnpmBuild', PnpmTask) {
+    group = 'build'
+    description = 'Build the Halo console UI with Vite'
+    args = ['build']
+    dependsOn tasks.named('pnpmInstall')
+    inputs.dir(layout.projectDirectory.dir('src'))
+    inputs.files(fileTree(
+        dir: layout.projectDirectory,
+        includes: ['*.cjs', '*.mjs', '*.ts', '*.js', '*.json', '*.yaml', '*.css']))
+    outputs.dir(layout.buildDirectory.dir('dist'))
+}
+
+tasks.register('pnpmCheck', PnpmTask) {
+    group = 'verification'
+    description = 'Type-check and unit-test the Halo console UI'
+    args = ['sanity']
+    dependsOn tasks.named('pnpmInstall')
+}
+
+tasks.register('verifyUiBundle') {
+    group = 'verification'
+    description = 'Fail when the Halo 2.28 ESM UI bundle is incomplete'
+    dependsOn tasks.named('pnpmBuild')
+    doLast {
+        def distDir = layout.buildDirectory.dir('dist').get().asFile
+        def manifestFile = new File(distDir, 'ui-plugin.json')
+        if (!manifestFile.exists()) {
+            throw new GradleException('UI manifest ui-plugin.json is missing; Halo will not load the plugin UI')
+        }
+        def manifest = new groovy.json.JsonSlurper().parse(manifestFile)
+        if (manifest.format != 'esm' || !manifest.entry) {
+            throw new GradleException('UI manifest ui-plugin.json must declare an ESM entry')
+        }
+        def entry = new File(distDir, manifest.entry.toString().replaceFirst('^\\./', ''))
+        if (!entry.exists() || entry.length() == 0) {
+            throw new GradleException("UI entry ${manifest.entry} is missing; Halo will not load the plugin UI")
+        }
+        if (manifest.style) {
+            def style = new File(distDir, manifest.style.toString().replaceFirst('^\\./', ''))
+            if (!style.exists() || style.length() == 0) {
+                throw new GradleException("UI style ${manifest.style} is missing")
+            }
+        }
+    }
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('pnpmCheck')
+}
+
+tasks.named('assemble') {
+    dependsOn tasks.named('verifyUiBundle')
+}

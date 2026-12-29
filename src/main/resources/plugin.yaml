@@ -1,0 +1,21 @@
+apiVersion: plugin.halo.run/v1alpha1
+kind: Plugin
+metadata:
+  name: storage-migrator
+spec:
+  version: "1.0.0"
+  requires: ">=2.28.0"
+  author:
+    name: Litx
+    website: https://litx.cn
+  settingName: storage-migrator-settings
+  configMapName: storage-migrator-config
+  homepage: https://github.com/litxiaoxi/halo-plugin-storage-migrator#readme
+  repo: https://github.com/litxiaoxi/halo-plugin-storage-migrator
+  issues: https://github.com/litxiaoxi/halo-plugin-storage-migrator/issues
+  displayName: "存储策略迁移"
+  logo: "logo.svg"
+  description: "将所选存储策略下的附件转存到另一个存储策略，并可按需原位改写站点扩展记录中的旧链接引用；支持预检、失败处理、暂停/继续、取消、回滚、确认与旧附件处置。"
+  license:
+    - name: "MIT"
+      url: "https://github.com/litxiaoxi/halo-plugin-storage-migrator/blob/main/LICENSE"

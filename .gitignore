@@ -1,0 +1,15 @@
+.gradle/
+build/
+bin/
+.vscode/
+*.iml
+.DS_Store
+.env
+.env.*
+*.log
+hs_err_pid*
+ui/node_modules/
+ui/build/
+ui/dist/
+node_modules/
+pnpm-debug.log*

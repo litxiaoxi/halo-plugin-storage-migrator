@@ -1,0 +1,26 @@
+apiVersion: v1alpha1
+kind: Setting
+metadata:
+  name: storage-migrator-settings
+spec:
+  forms:
+    - group: transfer
+      label: 转存设置
+      formSchema:
+        - $formkit: number
+          name: concurrency
+          label: 转存并发度
+          value: 3
+          min: 1
+          max: 10
+          validation: required|number|min:1|max:10
+          help: 同时转存的附件数量，取值 1–10，默认 3。
+        - $formkit: number
+          name: rateLimitPerSecond
+          label: 下载速率上限（MB/s）
+          value: 0
+          min: 0
+          max: 1024
+          step: 1
+          validation: number|min:0|max:1024
+          help: 任务级聚合下载速率上限，单位 MB/s（1 MB = 1048576 字节）。留空或 0 表示不限；限速请填写 1–1024 的整数。

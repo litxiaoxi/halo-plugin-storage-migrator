@@ -1,0 +1,73 @@
+apiVersion: v1alpha1
+kind: Role
+metadata:
+  name: role-template-storage-migrator-admin
+  labels:
+    halo.run/role-template: "true"
+  annotations:
+    rbac.authorization.halo.run/module: "存储策略迁移"
+    rbac.authorization.halo.run/display-name: "存储策略迁移管理员"
+    rbac.authorization.halo.run/description: "管理存储策略迁移任务：查询策略与附件、预检、创建与控制任务、确认与回滚"
+    rbac.authorization.halo.run/ui-permissions: |
+      ["plugin:storage-migrator:admin"]
+rules:
+  - apiGroups: ["console.api.storage-migrator.litx.cn"]
+    resources: ["policies", "attachments", "attachment-groups", "network-speed"]
+    verbs: ["get", "list"]
+  # POST /attachments/-/reference-stats 解析为 resource=attachments/subresource=reference-stats；
+  # POST /precheck、/preview 的 resource 段为单数，与路由路径一致。
+  - apiGroups: ["console.api.storage-migrator.litx.cn"]
+    resources: ["attachments/reference-stats", "precheck", "preview"]
+    verbs: ["create"]
+  - apiGroups: ["console.api.storage-migrator.litx.cn"]
+    resources: ["active-job"]
+    verbs: ["get", "list"]
+  - apiGroups: ["console.api.storage-migrator.litx.cn"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list"]
+  # POST /jobs/{name}/{subresource} 按 Halo RequestInfoFactory 解析为 resource=jobs、subresource=...、verb=create。
+  # POST /jobs/{name}/rewrite-items/{rewriteItemName}/exclude|rollback 同样解析为 jobs/rewrite-items + create。
+  - apiGroups: ["console.api.storage-migrator.litx.cn"]
+    resources:
+      [
+        "jobs/pause",
+        "jobs/resume",
+        "jobs/cancel",
+        "jobs/retry",
+        "jobs/abandon",
+        "jobs/rewrite-items",
+        "jobs/rewrite-decision",
+        "jobs/rollback-resolve",
+        "jobs/health-check",
+        "jobs/confirm",
+        "jobs/rollback",
+        "jobs/rollback-disposition",
+        "jobs/cleanup-retry",
+        "jobs/cleanup-items",
+        "jobs/force-abort",
+      ]
+    verbs: ["create"]
+  - apiGroups: ["console.api.storage-migrator.litx.cn"]
+    resources:
+      [
+        "jobs/progress",
+        "jobs/rollback-warnings",
+        "jobs/same-lineage-attachments",
+        "jobs/items",
+        "jobs/rewrite-items",
+      ]
+    verbs: ["get", "list"]
+  # 插件设置页使用 Halo 标准插件设置接口（api.console.halo.run/v1alpha1 下的 plugins），
+  # 仅授予本插件自身的设置访问权限。
+  - apiGroups: ["api.console.halo.run"]
+    resources: ["plugins"]
+    resourceNames: ["storage-migrator"]
+    verbs: ["get"]
+  - apiGroups: ["api.console.halo.run"]
+    resources: ["plugins/setting"]
+    resourceNames: ["storage-migrator"]
+    verbs: ["get"]
+  - apiGroups: ["api.console.halo.run"]
+    resources: ["plugins/json-config"]
+    resourceNames: ["storage-migrator"]
+    verbs: ["get", "update"]
