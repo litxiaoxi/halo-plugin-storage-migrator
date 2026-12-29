@@ -180,8 +180,8 @@ pnpm build
 
 ## 许可证
 
-- 插件代码与文档：[MIT](./LICENSE)
+- 本插件的代码与文档采用 [MIT 许可证](./LICENSE)。
 - 插件 JAR 打包的第三方组件：[THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md)
   - OSHI Core 6.8.0（`com.github.oshi:oshi-core`）：MIT
   - Java Native Access / JNA Platform 5.17.0（`net.java.dev.jna:jna`、`net.java.dev.jna:jna-platform`）：Apache-2.0（或 LGPL-2.1-or-later 双许可，本项目按 Apache-2.0 使用）
-- 许可证全文位于 [`licenses/`](./licenses/)，并随 JAR 一起分发。
+- 第三方组件许可证全文位于 [`licenses/`](./licenses/)，并随 JAR 一起分发；本插件 MIT 许可证全文见 [`LICENSE`](./LICENSE)。
