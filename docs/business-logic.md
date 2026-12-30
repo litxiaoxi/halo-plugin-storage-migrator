@@ -188,7 +188,7 @@
 
 ## 3. 查询类操作
 
-> 所有查询均只读，不写扩展、不占锁、不触发恢复；分页参数为 `page`（默认 1）、`size`（默认 10，上限 100，`GET /attachments` 上限 200），`page=0` 返回全部（忽略 `size`）；负数、非整数或越界参数返回 400 `migration.request.invalid`。
+> 所有查询均只读，不写扩展、不占锁、不触发恢复；分页参数为 `page`（默认 1）、`size`（默认 10，上限 100，`GET /attachments` 上限 200），除 `GET /attachments` 外 `page=0` 返回全部（忽略 `size`）；`GET /attachments` 必须从 1 开始分页（`page=0` 返回 400 `migration.request.invalid`）；负数、非整数或越界参数返回 400 `migration.request.invalid`。
 
 ### 3.1 查询存储策略列表 `GET /policies`
 

@@ -176,7 +176,7 @@ public class AnalysisService {
         var count = meta.getResultPageCount();
         var normalized = normalizePage(page, count);
         var result = new AnalysisDtos.PrecheckPage();
-        result.setPage(normalized);
+        result.setPage(normalized + 1);
         result.setPageCount(count);
         result.setSize(size);
         result.setTotal(meta.getTotal());
@@ -201,7 +201,7 @@ public class AnalysisService {
         var count = meta.getRecordPageCount();
         var normalized = normalizePage(page, count);
         var result = new AnalysisDtos.PreviewRecordPage();
-        result.setPage(normalized);
+        result.setPage(normalized + 1);
         result.setPageCount(count);
         result.setSize(size);
         result.setTotal(meta.getRecordCount());
