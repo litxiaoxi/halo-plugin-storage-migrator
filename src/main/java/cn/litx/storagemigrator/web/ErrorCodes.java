@@ -18,6 +18,10 @@ public final class ErrorCodes {
 
     public static final String ATTACHMENT_NOT_FOUND = "migration.attachment.notFound";
 
+    public static final String SELECTION_NOT_FOUND = "migration.selection.notFound";
+
+    public static final String ANALYSIS_NOT_FOUND = "migration.analysis.notFound";
+
     public static final String TASK_ALREADY_ACTIVE = "migration.task.alreadyActive";
 
     public static final String MAPPING_CONFLICT = "migration.mapping.conflict";

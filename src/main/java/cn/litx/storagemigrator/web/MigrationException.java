@@ -124,6 +124,20 @@ public class MigrationException extends RuntimeException {
             .build();
     }
 
+    public static MigrationException selectionNotFound(String selectionId) {
+        return builder(HttpStatus.NOT_FOUND, ErrorCodes.SELECTION_NOT_FOUND)
+            .message("选择快照不存在")
+            .detail("selectionId", selectionId)
+            .build();
+    }
+
+    public static MigrationException analysisNotFound(String analysisId) {
+        return builder(HttpStatus.NOT_FOUND, ErrorCodes.ANALYSIS_NOT_FOUND)
+            .message("分析任务不存在")
+            .detail("analysisId", analysisId)
+            .build();
+    }
+
     // ------------------------------------------------------------------ 409
 
     public static MigrationException taskAlreadyActive(String activeJobName, String phase, String purpose) {

@@ -34,6 +34,12 @@ public final class AnalysisModels {
         private int total;
         private int partCount;
         private boolean finalized;
+        /**
+         * True while a committed part may not be reflected in the seen index
+         * (for example after a crash between part commit and index append).
+         * The next append rebuilds the index from the committed parts.
+         */
+        private boolean indexDirty;
     }
 
     @Data

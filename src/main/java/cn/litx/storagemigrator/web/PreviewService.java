@@ -58,13 +58,39 @@ public class PreviewService {
             return Mono.error(MigrationException.requestInvalid("attachmentNames",
                 "must_be_a_batch_of_at_most_" + MAX_BATCH_SIZE));
         }
-        boolean rewriteReferences = request.getOptions() == null
+        boolean rewriteReferences = resolveRewriteReferences(request);
+        return previewResolved(request.getSourcePolicyName(),
+            request.getTargetPolicyName(), request.getAttachmentNames(), rewriteReferences);
+    }
+
+    /**
+     * Background-worker entry point: evaluates the complete selection in a
+     * single site scan instead of the public endpoint's single-batch limit.
+     * Resolves the selection once and returns the same response shape as
+     * {@link #preview(PreviewRequest)}.
+     */
+    public Mono<PreviewResponse> previewSelection(PreviewRequest request) {
+        if (request == null) {
+            return Mono.error(MigrationException.requestInvalid("body", "required"));
+        }
+        if (request.getAttachmentNames() == null || request.getAttachmentNames().isEmpty()) {
+            return Mono.error(MigrationException.requestInvalid("attachmentNames",
+                "must_not_be_empty"));
+        }
+        boolean rewriteReferences = resolveRewriteReferences(request);
+        return previewResolved(request.getSourcePolicyName(),
+            request.getTargetPolicyName(), request.getAttachmentNames(), rewriteReferences);
+    }
+
+    private static boolean resolveRewriteReferences(PreviewRequest request) {
+        return request.getOptions() == null
             || request.getOptions().getRewriteReferences() == null
             || request.getOptions().getRewriteReferences();
-        return selectionService.resolve(
-                request.getSourcePolicyName(),
-                request.getTargetPolicyName(),
-                request.getAttachmentNames())
+    }
+
+    private Mono<PreviewResponse> previewResolved(String sourcePolicyName,
+        String targetPolicyName, List<String> attachmentNames, boolean rewriteReferences) {
+        return selectionService.resolve(sourcePolicyName, targetPolicyName, attachmentNames)
             .flatMap(selection -> {
                 var computedAt = Times.now();
                 var patterns = selection.patternBuilder()

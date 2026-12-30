@@ -73,38 +73,36 @@ class AnalysisWorkerTest {
     }
 
     @Test
-    void previewMergesTheSameRecordAcrossBatchesWithoutDoubleCounting() {
+    void previewScansTheWholeSelectionOnceAndMergesEachRecord() {
         var store = new AnalysisStore(new ObjectMapper(), directory);
-        var selection = selection(store, 2);
+        var selection = selection(store, 45);
         var meta = task(store, selection, AnalysisModels.TaskType.PREVIEW);
         var preview = mock(PreviewService.class);
-        when(preview.validatePreviewSelection(any(), any(), any()))
-            .thenReturn(Mono.just(List.of()));
-        when(preview.preview(any())).thenAnswer(invocation -> {
+        when(preview.previewSelection(any())).thenAnswer(invocation -> {
             PreviewRequest request = invocation.getArgument(0);
             var field = new PreviewField("spec.content",
-                new ArrayList<>(request.getAttachmentNames()), 1);
+                new ArrayList<>(request.getAttachmentNames()), request.getAttachmentNames().size());
             var record = new PreviewRecord("content.halo.run", "v1alpha1", "Post", "post-1",
                 "Post", null, List.of(field));
             var response = new PreviewResponse();
             response.setRecords(List.of(record));
+            response.setAttachments(request.getAttachmentNames().stream()
+                .map(name -> new cn.litx.storagemigrator.web.dto.AttachmentImpact(
+                    name, name + ".png", 1, List.of(), false))
+                .toList());
             response.setSameLineageLiveAttachments(List.of());
             response.setScanErrors(List.of());
             return Mono.just(response);
-        });
-        // One attachment per batch is not required for correctness, but makes the
-        // two contributions explicit. The worker normally uses batches of 20.
-        var split = selectionWithParts(store, List.of("att-1"), List.of("att-2"));
-        store.updateTask(meta.getId(), current -> {
-            current.setSelectionId(split.getId());
-            current.setTotal(2);
-            return current;
         });
         var worker = new AnalysisWorker(store, mock(PrecheckService.class), preview,
             new BackgroundTaskRegistry());
 
         drain(worker, meta.getId());
 
+        ArgumentCaptor<PreviewRequest> requests = ArgumentCaptor.forClass(
+            PreviewRequest.class);
+        verify(preview, times(1)).previewSelection(requests.capture());
+        assertEquals(45, requests.getValue().getAttachmentNames().size());
         var done = store.task(meta.getId());
         assertEquals(1, done.getRecordCount());
         assertEquals(AnalysisModels.TaskStatus.COMPLETED, done.getStatus());
@@ -112,12 +110,62 @@ class AnalysisWorkerTest {
         assertEquals(1, page.size());
         var record = store.record(meta.getId(), page.get(0));
         assertEquals(1, record.getFields().size());
-        assertEquals(2, record.getFields().get(0).getReplacementsByBatch().size());
-        assertEquals(2, record.getFields().get(0).getAttachmentNames().size());
+        assertEquals(1, record.getFields().get(0).getReplacementsByBatch().size());
+        assertEquals(45, record.getFields().get(0).getAttachmentNames().size());
         var summary = store.readFinal(meta.getId(), "preview",
             AnalysisDtos.PreviewFinal.class);
         assertEquals(1, summary.getSummary().getAffectedRecordCount());
-        assertEquals(2, summary.getSummary().getEstimatedReplacements());
+        assertEquals(45, summary.getSummary().getEstimatedReplacements());
+        var impacts = store.readNamedPage(meta.getId(), "impacts", 0,
+            AnalysisDtos.ImpactPage.class);
+        assertEquals("att-0.png", impacts.getItems().get(0).getDisplayName());
+    }
+
+    @Test
+    void previewOrdersRecordsByModelAndNameAndDedupesScanErrors() {
+        var store = new AnalysisStore(new ObjectMapper(), directory);
+        var selection = selectionWithParts(store, "att-1");
+        var meta = task(store, selection, AnalysisModels.TaskType.PREVIEW);
+        var preview = mock(PreviewService.class);
+        when(preview.previewSelection(any())).thenAnswer(invocation -> {
+            var field = new PreviewField("spec.content", List.of("att-1"), 1);
+            var records = List.of(
+                new PreviewRecord("content.halo.run", "v1alpha1", "SinglePage", "page-b",
+                    null, null, List.of(field)),
+                new PreviewRecord("content.halo.run", "v1alpha1", "Post", "post-z",
+                    null, null, List.of(field)),
+                new PreviewRecord("content.halo.run", "v1alpha1", "Post", "post-a",
+                    null, null, List.of(field)),
+                new PreviewRecord("content.halo.run", "v1alpha1", "SinglePage", "page-a",
+                    null, null, List.of(field)));
+            var error = new cn.litx.storagemigrator.web.dto.ScanErrorView(
+                "content.halo.run", "v1alpha1", "Post", "broken", "read_failed");
+            var duplicate = new cn.litx.storagemigrator.web.dto.ScanErrorView(
+                "content.halo.run", "v1alpha1", "Post", "broken", "read_failed: again");
+            var response = new PreviewResponse();
+            response.setRecords(records);
+            response.setAttachments(List.of(new cn.litx.storagemigrator.web.dto.AttachmentImpact(
+                "att-1", "cover.png", 4, List.of(), false)));
+            response.setSameLineageLiveAttachments(List.of());
+            response.setScanErrors(List.of(error, duplicate));
+            return Mono.just(response);
+        });
+        var worker = new AnalysisWorker(store, mock(PrecheckService.class), preview,
+            new BackgroundTaskRegistry());
+
+        drain(worker, meta.getId());
+
+        var page = store.readRecordPage(meta.getId(), 0);
+        var names = page.stream().map(key -> store.record(meta.getId(), key).getName())
+            .toList();
+        assertEquals(List.of("post-a", "post-z", "page-a", "page-b"), names);
+        var done = store.task(meta.getId());
+        assertEquals(1, done.getErrorCount());
+        assertEquals(1, done.getErrorPageCount());
+        var errors = store.readNamedPage(meta.getId(), "errors", 0,
+            AnalysisDtos.ErrorPage.class);
+        assertEquals(1, errors.getItems().size());
+        assertEquals("broken", errors.getItems().get(0).getName());
     }
 
     @Test

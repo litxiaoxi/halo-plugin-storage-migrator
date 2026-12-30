@@ -66,25 +66,33 @@ public class AnalysisService {
         }
         try {
             return toView(store.appendNames(id, request.getNames()));
-        } catch (IllegalStateException error) {
+        } catch (AnalysisStore.SelectionFinalizedException error) {
             throw MigrationException.requestInvalid("selection", "already_finalized");
+        } catch (AnalysisStore.NotFoundException error) {
+            throw MigrationException.selectionNotFound(id);
+        } catch (AnalysisStore.InvalidIdException error) {
+            throw MigrationException.requestInvalid("name", "invalid_format");
         }
     }
 
     public AnalysisDtos.SelectionView finalizeSelection(String id, boolean allowEmpty) {
         try {
             return toView(store.finalizeSelection(id, allowEmpty));
-        } catch (IllegalStateException error) {
+        } catch (AnalysisStore.SelectionEmptyException error) {
             throw MigrationException.requestInvalid("selection", "must_not_be_empty");
+        } catch (AnalysisStore.NotFoundException error) {
+            throw MigrationException.selectionNotFound(id);
+        } catch (AnalysisStore.InvalidIdException error) {
+            throw MigrationException.requestInvalid("name", "invalid_format");
         }
     }
 
     public AnalysisDtos.SelectionView selection(String id) {
-        return toView(store.selection(id));
+        return toView(requireSelection(id));
     }
 
     public List<String> selectionNames(String id) {
-        var meta = store.selection(id);
+        var meta = requireSelection(id);
         if (!meta.isFinalized()) {
             throw MigrationException.requestInvalid("selectionId", "must_be_finalized");
         }
@@ -108,7 +116,7 @@ public class AnalysisService {
         if (selectionId == null) {
             throw MigrationException.requestInvalid("selectionId", "must_not_be_blank");
         }
-        var selection = store.selection(selectionId);
+        var selection = requireSelection(selectionId);
         if (!selection.isFinalized()) {
             throw MigrationException.requestInvalid("selectionId", "must_be_finalized");
         }
@@ -139,28 +147,28 @@ public class AnalysisService {
     }
 
     public AnalysisDtos.AnalysisView task(String id) {
-        return toView(store.task(id));
+        return toView(requireTask(id));
     }
 
     public AnalysisDtos.AnalysisView cancel(String id) {
-        return toView(store.updateTask(id, meta -> {
+        return analysisCall(id, () -> toView(store.updateTask(id, meta -> {
             if (meta.getStatus() == AnalysisModels.TaskStatus.COMPLETED) {
                 throw MigrationException.requestInvalid("analysis", "already_completed");
             }
             meta.setStatus(AnalysisModels.TaskStatus.CANCELLED);
             return meta;
-        }));
+        })));
     }
 
     public AnalysisDtos.AnalysisView retry(String id) {
-        return toView(store.updateTask(id, meta -> {
+        return analysisCall(id, () -> toView(store.updateTask(id, meta -> {
             if (meta.getStatus() != AnalysisModels.TaskStatus.FAILED) {
                 throw MigrationException.requestInvalid("analysis", "not_failed");
             }
             meta.setStatus(AnalysisModels.TaskStatus.PENDING);
             meta.setError(null);
             return meta;
-        }));
+        })));
     }
 
     public AnalysisDtos.PrecheckPage precheckPage(String id, int page, int size) {
@@ -249,12 +257,40 @@ public class AnalysisService {
         return store.readFinal(id, "preview", AnalysisDtos.PreviewFinal.class);
     }
 
+    private AnalysisModels.SelectionMeta requireSelection(String id) {
+        return selectionCall(id, () -> store.selection(id));
+    }
+
+    private AnalysisModels.TaskMeta requireTask(String id) {
+        return analysisCall(id, () -> store.task(id));
+    }
+
     private AnalysisModels.TaskMeta requireType(String id, AnalysisModels.TaskType type) {
-        var meta = store.task(id);
+        var meta = requireTask(id);
         if (meta.getType() != type) {
             throw MigrationException.requestInvalid("analysis", "has_different_type");
         }
         return meta;
+    }
+
+    private <T> T selectionCall(String id, java.util.function.Supplier<T> action) {
+        try {
+            return action.get();
+        } catch (AnalysisStore.NotFoundException error) {
+            throw MigrationException.selectionNotFound(id);
+        } catch (AnalysisStore.InvalidIdException error) {
+            throw MigrationException.requestInvalid("name", "invalid_format");
+        }
+    }
+
+    private <T> T analysisCall(String id, java.util.function.Supplier<T> action) {
+        try {
+            return action.get();
+        } catch (AnalysisStore.NotFoundException error) {
+            throw MigrationException.analysisNotFound(id);
+        } catch (AnalysisStore.InvalidIdException error) {
+            throw MigrationException.requestInvalid("name", "invalid_format");
+        }
     }
 
     private static int normalizePage(int page, int count) {

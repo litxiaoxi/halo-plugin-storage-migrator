@@ -2,12 +2,12 @@ package cn.litx.storagemigrator.analysis;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -64,18 +64,33 @@ public class AnalysisStore {
     }
 
     public AnalysisModels.SelectionMeta selection(String id) {
-        return readJson(selectionFile(id), AnalysisModels.SelectionMeta.class);
+        try {
+            return readJson(selectionFile(id), AnalysisModels.SelectionMeta.class);
+        } catch (IllegalStateException error) {
+            throw notFoundOrSame("Selection", id, error);
+        }
     }
 
     /**
      * Appends one bounded request's names. Duplicates already in the snapshot
      * are ignored, so a retried page cannot change the selection.
+     *
+     * <p>Committed part files are the source of truth; the seen buckets are an
+     * index. The dirty marker is persisted before touching buckets and cleared
+     * only after the new part is committed in {@code selection.json}, so a
+     * failure between those writes rebuilds the index from committed parts on
+     * the next append instead of silently dropping names.
      */
     public AnalysisModels.SelectionMeta appendNames(String id, List<String> names) {
         synchronized (lock("selection:" + id)) {
             var meta = selection(id);
             if (meta.isFinalized()) {
-                throw new IllegalStateException("Selection is finalized");
+                throw new SelectionFinalizedException("Selection is finalized");
+            }
+            if (meta.isIndexDirty()) {
+                rebuildSeenIndex(id, meta);
+                meta.setIndexDirty(false);
+                writeJson(selectionFile(id), meta);
             }
             var buckets = new java.util.HashMap<Integer, Set<String>>();
             var fresh = new ArrayList<String>();
@@ -96,11 +111,14 @@ public class AnalysisStore {
             if (!fresh.isEmpty()) {
                 var part = meta.getPartCount() + 1;
                 writeNames(partFile(id, part), fresh);
+                meta.setIndexDirty(true);
+                writeJson(selectionFile(id), meta);
                 for (var entry : freshByBucket.entrySet()) {
                     appendSeenBucket(id, entry.getKey(), entry.getValue());
                 }
                 meta.setPartCount(part);
                 meta.setTotal(meta.getTotal() + fresh.size());
+                meta.setIndexDirty(false);
                 writeJson(selectionFile(id), meta);
             }
             return meta;
@@ -111,7 +129,7 @@ public class AnalysisStore {
         synchronized (lock("selection:" + id)) {
             var meta = selection(id);
             if (!allowEmpty && meta.getTotal() == 0) {
-                throw new IllegalStateException("Selection is empty");
+                throw new SelectionEmptyException("Selection is empty");
             }
             meta.setFinalized(true);
             writeJson(selectionFile(id), meta);
@@ -226,17 +244,84 @@ public class AnalysisStore {
     }
 
     private void writeNames(Path file, List<String> names) {
+        Path tmp = null;
         try {
             Files.createDirectories(file.getParent());
             var text = new StringBuilder();
             for (var name : names) {
                 text.append(mapper.writeValueAsString(name)).append('\n');
             }
-            Files.writeString(file, text.toString(), StandardCharsets.UTF_8,
+            tmp = file.resolveSibling(file.getFileName() + "." + UUID.randomUUID() + ".tmp");
+            Files.writeString(tmp, text.toString(), StandardCharsets.UTF_8,
                 StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            replaceWithRetry(tmp, file);
+            tmp = null;
         } catch (IOException error) {
             throw new IllegalStateException("Failed to write selection part", error);
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // Best-effort cleanup of an unfinished temporary file.
+                }
+            }
         }
+    }
+
+    /**
+     * Rebuilds the seen index from the committed part files. Parts are
+     * immutable once committed, so rebuilding is idempotent and safe to retry.
+     */
+    private void rebuildSeenIndex(String id, AnalysisModels.SelectionMeta meta) {
+        var seenDir = selectionDir(id).resolve("seen");
+        var tempDir = selectionDir(id).resolve("seen-rebuild-" + UUID.randomUUID());
+        try {
+            Files.createDirectories(tempDir);
+            var buckets = new java.util.LinkedHashMap<Integer,
+                java.util.LinkedHashSet<String>>();
+            for (int part = 1; part <= meta.getPartCount(); part++) {
+                for (var name : selectionBatch(id, part, 0, Integer.MAX_VALUE)) {
+                    buckets.computeIfAbsent(bucketOf(name),
+                        ignored -> new java.util.LinkedHashSet<>()).add(name);
+                }
+            }
+            for (var entry : buckets.entrySet()) {
+                var text = new StringBuilder();
+                for (var name : entry.getValue()) {
+                    text.append(mapper.writeValueAsString(name)).append('\n');
+                }
+                Files.writeString(tempDir.resolve(String.format("b-%03d.jsonl",
+                        entry.getKey())), text.toString(), StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            }
+            deleteRecursively(seenDir);
+            Files.move(tempDir, seenDir);
+        } catch (IOException error) {
+            throw new IllegalStateException("Failed to rebuild selection index", error);
+        } finally {
+            try {
+                if (Files.exists(tempDir)) {
+                    deleteRecursively(tempDir);
+                }
+            } catch (IOException ignored) {
+                // Best-effort cleanup of an unfinished rebuild directory.
+            }
+        }
+    }
+
+    private static void deleteRecursively(Path path) throws IOException {
+        if (!Files.exists(path)) {
+            return;
+        }
+        if (Files.isDirectory(path)) {
+            try (var stream = Files.list(path)) {
+                for (var child : stream.toList()) {
+                    deleteRecursively(child);
+                }
+            }
+        }
+        Files.deleteIfExists(path);
     }
 
     // ------------------------------------------------------------------ tasks
@@ -249,7 +334,11 @@ public class AnalysisStore {
     }
 
     public AnalysisModels.TaskMeta task(String id) {
-        return readJson(taskFile(id), AnalysisModels.TaskMeta.class);
+        try {
+            return readJson(taskFile(id), AnalysisModels.TaskMeta.class);
+        } catch (IllegalStateException error) {
+            throw notFoundOrSame("Analysis", id, error);
+        }
     }
 
     public AnalysisModels.TaskMeta updateTask(String id,
@@ -329,6 +418,31 @@ public class AnalysisStore {
     public <T> T readNamedPage(String taskId, String prefix, int page, Class<T> type) {
         return readJson(taskDir(taskId).resolve(prefix)
             .resolve(String.format("page-%06d.json", page)), type);
+    }
+
+    /**
+     * Removes every result file of a task so a (re)started analysis does not
+     * see stale records or pages from a previous failed or cancelled run.
+     */
+    public void resetResults(String taskId) {
+        var dir = taskDir(taskId);
+        try {
+            deleteRecursively(dir.resolve("records"));
+            deleteRecursively(dir.resolve("errors"));
+            deleteRecursively(dir.resolve("impacts"));
+            deleteRecursively(dir.resolve("final"));
+            if (Files.isDirectory(dir)) {
+                try (var stream = Files.list(dir)) {
+                    for (var path : stream.toList()) {
+                        if (path.getFileName().toString().startsWith("result-")) {
+                            deleteRecursively(path);
+                        }
+                    }
+                }
+            }
+        } catch (IOException error) {
+            throw new IllegalStateException("Failed to reset analysis results", error);
+        }
     }
 
     // ----------------------------------------------- merged preview records
@@ -504,9 +618,51 @@ public class AnalysisStore {
 
     private static String safe(String id) {
         if (id == null || !id.matches("[a-zA-Z0-9_-]+")) {
-            throw new IllegalArgumentException("Unsafe storage id");
+            throw new InvalidIdException("Unsafe storage id");
         }
         return id;
+    }
+
+    private static RuntimeException notFoundOrSame(String resource, String id,
+        IllegalStateException error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof NoSuchFileException) {
+                return new NotFoundException(resource + " not found: " + id);
+            }
+        }
+        return error;
+    }
+
+    /** Thrown when a selection or analysis id does not exist on disk. */
+    public static class NotFoundException extends RuntimeException {
+
+        public NotFoundException(String message) {
+            super(message);
+        }
+    }
+
+    /** Thrown when a resource id cannot safely map to a storage path. */
+    public static class InvalidIdException extends IllegalArgumentException {
+
+        public InvalidIdException(String message) {
+            super(message);
+        }
+    }
+
+    /** Thrown when names are appended to an already finalized selection. */
+    public static class SelectionFinalizedException extends IllegalStateException {
+
+        public SelectionFinalizedException(String message) {
+            super(message);
+        }
+    }
+
+    /** Thrown when a non-empty selection is required but no names were added. */
+    public static class SelectionEmptyException extends IllegalStateException {
+
+        public SelectionEmptyException(String message) {
+            super(message);
+        }
     }
 
     private static String value(String value) {

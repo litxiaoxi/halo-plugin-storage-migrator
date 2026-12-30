@@ -6,12 +6,15 @@ import cn.litx.storagemigrator.web.PreviewService;
 import cn.litx.storagemigrator.web.dto.AttachmentImpact;
 import cn.litx.storagemigrator.web.dto.ModelRecordCount;
 import cn.litx.storagemigrator.web.dto.PrecheckRequest;
+import cn.litx.storagemigrator.web.dto.PreviewOptions;
+import cn.litx.storagemigrator.web.dto.PreviewRecord;
 import cn.litx.storagemigrator.web.dto.PreviewRequest;
 import cn.litx.storagemigrator.web.dto.PreviewResponse;
 import cn.litx.storagemigrator.web.dto.PreviewSummary;
 import cn.litx.storagemigrator.web.dto.ScanErrorView;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -124,6 +127,10 @@ public class AnalysisWorker {
                 .then()
                 .onErrorResume(error -> markFailed(task.getId(), error));
         }
+        if (task.getType() == AnalysisModels.TaskType.PREVIEW) {
+            return runPreview(task.getId())
+                .onErrorResume(error -> markFailed(task.getId(), error));
+        }
         BatchPlan plan;
         try {
             plan = nextBatch(task);
@@ -146,8 +153,7 @@ public class AnalysisWorker {
             return Mono.fromRunnable(() -> commitCursorOnly(task.getId(), plan))
                 .subscribeOn(Schedulers.boundedElastic()).then();
         }
-        return (task.getType() == AnalysisModels.TaskType.PRECHECK
-            ? runPrecheck(task, plan) : runPreview(task, plan))
+        return runPrecheck(task, plan)
             .onErrorResume(error -> markFailed(task.getId(), error));
     }
 
@@ -222,65 +228,104 @@ public class AnalysisWorker {
         });
     }
 
-    private Mono<Void> runPreview(AnalysisModels.TaskMeta task, BatchPlan plan) {
-        var prepare = task.getProcessed() == 0
-            ? preparePreviewContext(task)
-            : Mono.<Void>empty();
-        return prepare.then(Mono.defer(() -> {
-            var request = new PreviewRequest();
-            request.setSourcePolicyName(task.getSourcePolicyName());
-            request.setTargetPolicyName(task.getTargetPolicyName());
-            request.setAttachmentNames(plan.names());
-            var options = new cn.litx.storagemigrator.web.dto.PreviewOptions();
-            options.setRewriteReferences(true);
-            request.setOptions(options);
-            return previewService.preview(request)
-                .timeout(PREVIEW_BATCH_TIMEOUT)
-                .publishOn(Schedulers.boundedElastic())
-                .doOnNext(response -> commitPreview(task.getId(), plan, response))
-                .then();
-        }));
+    /**
+     * Runs one preview scan over the complete selection. A single site scan
+     * covers every selected attachment, so a selection of any size performs
+     * the same number of record reads as a one-shot preview.
+     */
+    private Mono<Void> runPreview(String taskId) {
+        return Mono.fromCallable(() -> preparePreview(taskId))
+            .subscribeOn(Schedulers.boundedElastic())
+            .flatMap(request -> {
+                if (request == null) {
+                    return Mono.empty();
+                }
+                return previewService.previewSelection(request)
+                    .timeout(PREVIEW_BATCH_TIMEOUT)
+                    .publishOn(Schedulers.boundedElastic())
+                    .doOnNext(response -> commitPreview(taskId, response))
+                    .then();
+            });
     }
 
     /**
-     * Validates the complete selection once before the first batch so
-     * cross-batch mapping conflicts fail the task and same-lineage live
-     * attachments are classified against every selected attachment.
+     * Clears results from a previous failed/cancelled attempt and builds the
+     * whole-selection preview request. Returns {@code null} when the task was
+     * cancelled before it started.
      */
-    private Mono<Void> preparePreviewContext(AnalysisModels.TaskMeta task) {
-        return Mono.fromCallable(() -> store.allSelectionNames(task.getSelectionId()))
-            .subscribeOn(Schedulers.boundedElastic())
-            .flatMap(names -> previewService.validatePreviewSelection(
-                task.getSourcePolicyName(), task.getTargetPolicyName(), names))
-            .doOnNext(sameLineage -> {
-                var context = new AnalysisDtos.PreviewContext();
-                context.setSameLineage(sameLineage == null
-                    ? new ArrayList<>() : sameLineage);
-                store.writeFinal(task.getId(), "preview-context", context);
-            })
-            .then();
+    private PreviewRequest preparePreview(String taskId) {
+        return store.mutateTask(taskId, meta -> {
+            if (isCancelled(meta)) {
+                return null;
+            }
+            meta.setProcessed(0);
+            meta.setCursorPart(0);
+            meta.setCursorOffset(0);
+            meta.setResultPageCount(0);
+            meta.setRecordCount(0);
+            meta.setRecordPageCount(0);
+            meta.setErrorCount(0);
+            meta.setErrorPageCount(0);
+            meta.setImpactPageCount(0);
+            store.resetResults(taskId);
+            var request = new PreviewRequest();
+            request.setSourcePolicyName(meta.getSourcePolicyName());
+            request.setTargetPolicyName(meta.getTargetPolicyName());
+            request.setAttachmentNames(store.allSelectionNames(meta.getSelectionId()));
+            var options = new PreviewOptions();
+            options.setRewriteReferences(true);
+            request.setOptions(options);
+            return request;
+        });
     }
 
-    private void commitPreview(String taskId, BatchPlan plan, PreviewResponse response) {
+    private void commitPreview(String taskId, PreviewResponse response) {
         store.mutateTask(taskId, meta -> {
             if (isCancelled(meta)) {
                 return null;
             }
-            var records = response.getRecords() == null ? List.<
-                cn.litx.storagemigrator.web.dto.PreviewRecord>of() : response.getRecords();
-            var batchKey = plan.part() + ":" + plan.names().get(0);
+            var records = response.getRecords() == null ? List.<PreviewRecord>of()
+                : response.getRecords();
             for (var record : records) {
-                mergeRecord(taskId, record, batchKey);
+                mergeRecord(taskId, record, "scan");
             }
-            store.writeResultPage(taskId, meta.getResultPageCount(), response);
-            meta.setResultPageCount(meta.getResultPageCount() + 1);
-            advanceCursor(meta, plan);
+            // Only scan errors need to survive into finalization; records are
+            // already merged into their own files.
+            var batchPage = new AnalysisDtos.PreviewBatchPage();
+            batchPage.setScanErrors(response.getScanErrors() == null
+                ? List.of() : new ArrayList<>(response.getScanErrors()));
+            store.writeResultPage(taskId, 0, batchPage);
+            meta.setResultPageCount(1);
+            var context = new AnalysisDtos.PreviewContext();
+            context.setSameLineage(response.getSameLineageLiveAttachments() == null
+                ? new ArrayList<>() : new ArrayList<>(response.getSameLineageLiveAttachments()));
+            context.setDisplayNames(displayNames(response));
+            store.writeFinal(taskId, "preview-context", context);
+            meta.setProcessed(meta.getTotal());
+            if (meta.getStatus() == AnalysisModels.TaskStatus.RUNNING) {
+                meta.setStatus(AnalysisModels.TaskStatus.FINALIZING);
+            }
             return null;
         });
     }
 
-    private void mergeRecord(String taskId,
-        cn.litx.storagemigrator.web.dto.PreviewRecord incoming, String batchKey) {
+    private static Map<String, String> displayNames(PreviewResponse response) {
+        var names = new LinkedHashMap<String, String>();
+        if (response.getAttachments() == null) {
+            return names;
+        }
+        for (var impact : response.getAttachments()) {
+            if (impact == null || impact.getAttachmentName() == null) {
+                continue;
+            }
+            if (impact.getDisplayName() != null && !impact.getDisplayName().isBlank()) {
+                names.put(impact.getAttachmentName(), impact.getDisplayName());
+            }
+        }
+        return names;
+    }
+
+    private void mergeRecord(String taskId, PreviewRecord incoming, String batchKey) {
         var stored = new AnalysisModels.StoredRecord();
         stored.setGroup(incoming.getGroup());
         stored.setVersion(incoming.getVersion());
@@ -309,7 +354,7 @@ public class AnalysisWorker {
                     names.addAll(field.getAttachmentNames());
                     target.setAttachmentNames(new ArrayList<>(names));
                 }
-                // A retried commit replaces this batch's contribution rather
+                // A retried commit replaces this scan's contribution rather
                 // than adding it a second time.
                 target.getReplacementsByBatch().put(batchKey,
                     field.getEstimatedReplacements());
@@ -367,64 +412,81 @@ public class AnalysisWorker {
     }
 
     private void finalizePreview(String taskId, AnalysisModels.TaskMeta meta) {
-        var keys = store.recordKeys(taskId);
-        int pageCount = (keys.size() + RECORD_PAGE_SIZE - 1) / RECORD_PAGE_SIZE;
+        var entries = new ArrayList<RecordEntry>();
         Map<String, ModelRecordCount> models = new TreeMap<>();
         Map<String, Map<String, ModelRecordCount>> attachmentModels = new HashMap<>();
         int replacements = 0;
         int recordCount = 0;
+        for (var key : store.recordKeys(taskId)) {
+            var record = store.record(taskId, key);
+            if (record == null) {
+                continue;
+            }
+            entries.add(new RecordEntry(key, value(record.getGroup()),
+                value(record.getVersion()), value(record.getKind()), value(record.getName())));
+            recordCount++;
+            var modelKey = value(record.getGroup()) + " " + value(record.getVersion())
+                + " " + value(record.getKind());
+            var model = models.computeIfAbsent(modelKey, ignored -> new ModelRecordCount(
+                record.getGroup(), record.getVersion(), record.getKind(), 0));
+            model.setRecordCount(model.getRecordCount() + 1);
+            var referenced = new LinkedHashSet<String>();
+            for (var field : record.getFields()) {
+                for (var contribution : field.getReplacementsByBatch().values()) {
+                    replacements += contribution;
+                }
+                referenced.addAll(field.getAttachmentNames());
+            }
+            for (var attachment : referenced) {
+                var byModel = attachmentModels.computeIfAbsent(attachment,
+                    ignored -> new TreeMap<>());
+                byModel.computeIfAbsent(modelKey, ignored -> new ModelRecordCount(
+                    record.getGroup(), record.getVersion(), record.getKind(), 0))
+                    .setRecordCount(byModel.get(modelKey).getRecordCount() + 1);
+            }
+        }
+        // Record pages follow the same model/name ordering as the one-shot
+        // preview response instead of the hash-derived record file names.
+        entries.sort(Comparator
+            .comparing(RecordEntry::group)
+            .thenComparing(RecordEntry::version)
+            .thenComparing(RecordEntry::kind)
+            .thenComparing(RecordEntry::name));
+        int pageCount = (entries.size() + RECORD_PAGE_SIZE - 1) / RECORD_PAGE_SIZE;
         for (int page = 0; page < pageCount; page++) {
             int from = page * RECORD_PAGE_SIZE;
-            int to = Math.min(from + RECORD_PAGE_SIZE, keys.size());
-            var pageKeys = new ArrayList<String>();
-            for (var key : keys.subList(from, to)) {
-                var record = store.record(taskId, key);
-                if (record == null) {
-                    continue;
-                }
-                pageKeys.add(key);
-                recordCount++;
-                var modelKey = value(record.getGroup()) + " " + value(record.getVersion())
-                    + " " + value(record.getKind());
-                var model = models.computeIfAbsent(modelKey, ignored -> new ModelRecordCount(
-                    record.getGroup(), record.getVersion(), record.getKind(), 0));
-                model.setRecordCount(model.getRecordCount() + 1);
-                var referenced = new LinkedHashSet<String>();
-                for (var field : record.getFields()) {
-                    for (var contribution : field.getReplacementsByBatch().values()) {
-                        replacements += contribution;
-                    }
-                    referenced.addAll(field.getAttachmentNames());
-                }
-                for (var attachment : referenced) {
-                    var byModel = attachmentModels.computeIfAbsent(attachment,
-                        ignored -> new TreeMap<>());
-                    byModel.computeIfAbsent(modelKey, ignored -> new ModelRecordCount(
-                        record.getGroup(), record.getVersion(), record.getKind(), 0))
-                        .setRecordCount(byModel.get(modelKey).getRecordCount() + 1);
-                }
+            int to = Math.min(from + RECORD_PAGE_SIZE, entries.size());
+            var pageKeys = new ArrayList<String>(to - from);
+            for (int i = from; i < to; i++) {
+                pageKeys.add(entries.get(i).key());
             }
             store.writeRecordPage(taskId, page, pageKeys);
         }
         meta.setRecordCount(recordCount);
         meta.setRecordPageCount(pageCount);
 
-        int errors = 0;
-        int errorPageIndex = 0;
-        var errorBuffer = new ArrayList<ScanErrorView>();
+        var uniqueErrors = new LinkedHashMap<String, ScanErrorView>();
         for (int page = 0; page < meta.getResultPageCount(); page++) {
-            var response = store.readResultPage(taskId, page, PreviewResponse.class);
-            var pageErrors = response.getScanErrors();
+            var result = store.readResultPage(taskId, page,
+                AnalysisDtos.PreviewBatchPage.class);
+            var pageErrors = result.getScanErrors();
             if (pageErrors == null) {
                 continue;
             }
             for (var error : pageErrors) {
-                errorBuffer.add(error);
-                errors++;
-                if (errorBuffer.size() == ERROR_PAGE_SIZE) {
-                    writeErrorPage(taskId, errorPageIndex++, errorBuffer);
-                    errorBuffer.clear();
+                if (error != null) {
+                    uniqueErrors.putIfAbsent(errorKey(error), error);
                 }
+            }
+        }
+        int errors = uniqueErrors.size();
+        int errorPageIndex = 0;
+        var errorBuffer = new ArrayList<ScanErrorView>();
+        for (var error : uniqueErrors.values()) {
+            errorBuffer.add(error);
+            if (errorBuffer.size() == ERROR_PAGE_SIZE) {
+                writeErrorPage(taskId, errorPageIndex++, errorBuffer);
+                errorBuffer.clear();
             }
         }
         if (!errorBuffer.isEmpty()) {
@@ -443,7 +505,12 @@ public class AnalysisWorker {
             ? new ArrayList<>() : new ArrayList<>(context.getSameLineage()));
         finalView.setErrorCount(errors);
         store.writeFinal(taskId, "preview", finalView);
-        writeImpactPages(taskId, meta, attachmentModels);
+        writeImpactPages(taskId, meta, attachmentModels, context.getDisplayNames());
+    }
+
+    private static String errorKey(ScanErrorView error) {
+        return value(error.getGroup()) + " " + value(error.getVersion())
+            + " " + value(error.getKind()) + " " + value(error.getName());
     }
 
     private void writeErrorPage(String taskId, int pageIndex, List<ScanErrorView> items) {
@@ -455,7 +522,8 @@ public class AnalysisWorker {
     }
 
     private void writeImpactPages(String taskId, AnalysisModels.TaskMeta meta,
-        Map<String, Map<String, ModelRecordCount>> attachmentModels) {
+        Map<String, Map<String, ModelRecordCount>> attachmentModels,
+        Map<String, String> displayNames) {
         var selection = store.selection(meta.getSelectionId());
         int total = selection.getTotal();
         int pageCount = (total + IMPACT_PAGE_SIZE - 1) / IMPACT_PAGE_SIZE;
@@ -465,7 +533,11 @@ public class AnalysisWorker {
             var byModel = attachmentModels.get(name);
             int count = byModel == null ? 0 : byModel.values().stream()
                 .mapToInt(ModelRecordCount::getRecordCount).sum();
-            current.add(new AttachmentImpact(name, name, count,
+            var displayName = displayNames == null ? null : displayNames.get(name);
+            if (displayName == null || displayName.isBlank()) {
+                displayName = name;
+            }
+            current.add(new AttachmentImpact(name, displayName, count,
                 byModel == null ? List.of() : new ArrayList<>(byModel.values()),
                 count == 0));
             if (current.size() == IMPACT_PAGE_SIZE) {
@@ -535,6 +607,10 @@ public class AnalysisWorker {
 
     private static String value(String value) {
         return value == null ? "" : value;
+    }
+
+    private record RecordEntry(String key, String group, String version, String kind,
+                               String name) {
     }
 
     private record BatchPlan(boolean done, List<String> names, int part,

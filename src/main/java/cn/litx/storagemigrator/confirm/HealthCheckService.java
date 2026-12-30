@@ -121,7 +121,9 @@ public class HealthCheckService {
                 var run = progressService.begin(jobName);
                 return extensionOps.listItems(jobName)
                     .flatMap(items -> evaluateAndPersist(jobName, job, items, run))
-                    .doOnError(run::fail);
+                    .doOnError(run::fail)
+                    .doOnCancel(() -> run.fail(new java.util.concurrent.CancellationException(
+                        "健康校验已取消")));
             });
     }
 
@@ -148,7 +150,9 @@ public class HealthCheckService {
                     evaluation.checksByItem(), run)))
                 .thenReturn(evaluation.result()))
             .doOnSuccess(result -> run.complete())
-            .doOnError(run::fail);
+            .doOnError(run::fail)
+            .doOnCancel(() -> run.fail(new java.util.concurrent.CancellationException(
+                "健康校验已取消")));
     }
 
     /** Pure evaluation: reads attachments and scans records, writes nothing. */

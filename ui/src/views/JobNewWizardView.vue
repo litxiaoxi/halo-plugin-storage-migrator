@@ -387,6 +387,8 @@ async function createSelectionSnapshot(
   return selection.id;
 }
 
+class AnalysisTerminalError extends Error {}
+
 async function waitForAnalysis(
   taskId: string,
   isCurrent: () => boolean,
@@ -400,10 +402,10 @@ async function waitForAnalysis(
     const task = await storageMigratorApi.getAnalysis(taskId);
     if (task.status === "COMPLETED") return task;
     if (task.status === "FAILED") {
-      throw new Error(task.error || "分析批次执行失败");
+      throw new AnalysisTerminalError(task.error || "分析批次执行失败");
     }
     if (task.status === "CANCELLED") {
-      throw new Error("分析已取消");
+      throw new AnalysisTerminalError("分析已取消");
     }
     onProgress?.(task);
     await sleep(400);
@@ -529,6 +531,7 @@ async function loadPrecheck() {
     }
     return;
   }
+  let taskId: string | null = null;
   try {
     const selectionId = await createSelectionSnapshot(
       [...selectedNames.value],
@@ -539,12 +542,14 @@ async function loadPrecheck() {
       type: "PRECHECK",
       selectionId,
     });
+    taskId = task.id;
     activePrecheckTaskId = task.id;
     const finished = await waitForAnalysis(task.id, isCurrent, (current) => {
       precheckProgressLabel.value = `正在分批预检 ${current.processed} / ${current.total}`;
     });
     if (!isCurrent()) return;
     activePrecheckTaskId = null;
+    taskId = null;
     const result = await loadCombinedPrecheck(finished);
     if (!isCurrent()) return;
     precheckResult.value = result;
@@ -554,6 +559,12 @@ async function loadPrecheck() {
       .filter((item) => item.result === "COMPATIBLE")
       .map((item) => item.attachmentName);
   } catch (error) {
+    if (taskId && isCurrent() && !(error instanceof AnalysisTerminalError)) {
+      cancelTaskQuietly(taskId);
+    }
+    if (taskId && activePrecheckTaskId === taskId) {
+      activePrecheckTaskId = null;
+    }
     if (!isCurrent()) return;
     precheckResult.value = null;
     precheckResultKey.value = null;
@@ -631,6 +642,7 @@ async function loadPreview() {
     }
     return;
   }
+  let taskId: string | null = null;
   try {
     const selectionId = await createSelectionSnapshot(
       [...acceptedNames.value],
@@ -641,18 +653,29 @@ async function loadPreview() {
       type: "PREVIEW",
       selectionId,
     });
+    taskId = task.id;
     activePreviewTaskId = task.id;
     const finished = await waitForAnalysis(task.id, isCurrent, (current) => {
-      previewProgressLabel.value = `正在分批计算影响面 ${current.processed} / ${current.total}`;
+      previewProgressLabel.value =
+        current.processed > 0
+          ? `正在计算影响面 ${current.processed} / ${current.total}`
+          : "正在扫描站点记录并计算影响面…";
     });
     if (!isCurrent()) return;
     activePreviewTaskId = null;
+    taskId = null;
     const result = await loadCombinedPreview(finished);
     if (!isCurrent()) return;
     previewResult.value = result;
     previewResultKey.value = key;
     previewError.value = null;
   } catch (error) {
+    if (taskId && isCurrent() && !(error instanceof AnalysisTerminalError)) {
+      cancelTaskQuietly(taskId);
+    }
+    if (taskId && activePreviewTaskId === taskId) {
+      activePreviewTaskId = null;
+    }
     if (!isCurrent()) return;
     previewResult.value = null;
     previewResultKey.value = null;

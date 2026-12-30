@@ -9,6 +9,7 @@ import cn.litx.storagemigrator.web.dto.ScanErrorView;
 import cn.litx.storagemigrator.web.dto.SourceWarning;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import lombok.Data;
 
 /**
@@ -129,6 +130,16 @@ public final class AnalysisDtos {
     public static class PreviewContext {
         private List<SameLineageLiveAttachmentView> sameLineage =
             new ArrayList<>();
+        private Map<String, String> displayNames = new java.util.LinkedHashMap<>();
+    }
+
+    /**
+     * Per-result-page payload of a preview scan. Only scan errors are
+     * persisted here; merged records live in their own files.
+     */
+    @Data
+    public static class PreviewBatchPage {
+        private List<ScanErrorView> scanErrors = new ArrayList<>();
     }
 
     @Data
