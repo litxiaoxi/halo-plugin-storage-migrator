@@ -50,7 +50,8 @@ export const HealthCheckIssueCodeEnum = {
     NewAttachmentMissing: 'NEW_ATTACHMENT_MISSING',
     NewUrlUnreachable: 'NEW_URL_UNREACHABLE',
     NewUrlContentMismatch: 'NEW_URL_CONTENT_MISMATCH',
-    NewUrlUnverifiable: 'NEW_URL_UNVERIFIABLE'
+    NewUrlUnverifiable: 'NEW_URL_UNVERIFIABLE',
+    ReferenceScanFailed: 'REFERENCE_SCAN_FAILED'
 } as const;
 
 export type HealthCheckIssueCodeEnum = typeof HealthCheckIssueCodeEnum[keyof typeof HealthCheckIssueCodeEnum];

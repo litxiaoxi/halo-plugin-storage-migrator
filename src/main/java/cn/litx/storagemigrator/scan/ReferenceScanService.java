@@ -11,6 +11,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
@@ -158,5 +159,37 @@ public class ReferenceScanService {
         public boolean referenced() {
             return !hits.isEmpty();
         }
+
+        /** Whether any whole-model or per-record read failed during the scan. */
+        public boolean hasErrors() {
+            return !errors.isEmpty();
+        }
+    }
+
+    /**
+     * Builds the error thrown when a reference scan reports read failures:
+     * reference state is unknown, so callers must abort cleanup and keep
+     * attachments instead of treating them as unreferenced.
+     */
+    public static IllegalStateException scanFailed(ScanResult result) {
+        var errors = result == null ? List.<RecordRef>of() : result.errors();
+        var summary = errors.stream()
+            .limit(3)
+            .map(ReferenceScanService::recordLabel)
+            .collect(Collectors.joining("; "));
+        return new IllegalStateException("引用扫描失败（" + errors.size()
+            + " 条记录读取失败），引用状态未知，已中止清理并保留附件"
+            + (Texts.isBlank(summary) ? "" : ": " + summary));
+    }
+
+    /** Human-readable locator of a record or whole-model scan error. */
+    public static String recordLabel(RecordRef ref) {
+        if (ref == null) {
+            return "*";
+        }
+        return Texts.defaultIfBlank(ref.getGroup(), "core") + "/"
+            + Texts.defaultIfBlank(ref.getVersion(), "*") + "/"
+            + Texts.defaultIfBlank(ref.getKind(), "*") + "/"
+            + Texts.defaultIfBlank(ref.getName(), "*");
     }
 }

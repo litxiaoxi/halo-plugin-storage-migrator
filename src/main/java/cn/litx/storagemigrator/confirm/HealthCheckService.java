@@ -19,6 +19,7 @@ import cn.litx.storagemigrator.model.HealthCheckWarningKind;
 import cn.litx.storagemigrator.model.JobPhase;
 import cn.litx.storagemigrator.model.ModelValidator;
 import cn.litx.storagemigrator.model.OldAttachmentChange;
+import cn.litx.storagemigrator.model.RecordRef;
 import cn.litx.storagemigrator.model.ResidualReference;
 import cn.litx.storagemigrator.model.SourceCheck;
 import cn.litx.storagemigrator.model.SourceCheckStatus;
@@ -72,6 +73,8 @@ public class HealthCheckService {
         "旧附件记录已缺失，回滚将无法保证恢复原始旧链接，删除结果可能异常";
     public static final String MSG_OLD_CHANGED =
         "旧附件关键字段已变化，回滚将无法保证恢复原始旧链接，删除结果可能异常";
+    public static final String MSG_REFERENCE_SCAN_FAILED =
+        "引用扫描读取记录失败，引用状态未知，无法确认无误";
     public static final String MSG_SCAN_SCOPE_REWRITE =
         "全部公开 API 可读非排除记录（含历史版本、草稿、未发布/回收站、评论、主题与插件设置、"
             + "第三方插件模型等）已原位改写，不创建迁移快照；未注册孤儿扩展、磁盘主题模板文件等"
@@ -148,10 +151,16 @@ public class HealthCheckService {
                     }
                 }
                 return referenceScanService.scanByName(urlsByItem)
-                    .flatMap(scan -> warningService.evaluate(items)
-                        .flatMap(oldEvaluation -> buildCleanupPreview(job, transferred, scan)
-                            .map(preview -> buildEvaluation(now, job, failures, unverifiable,
-                                scan, oldEvaluation, preview))));
+                    .flatMap(scan -> {
+                        var allFailures = new ArrayList<>(failures);
+                        for (var error : scan.errors()) {
+                            allFailures.add(scanFailure(error));
+                        }
+                        return warningService.evaluate(items)
+                            .flatMap(oldEvaluation -> buildCleanupPreview(job, transferred, scan)
+                                .map(preview -> buildEvaluation(now, job, allFailures,
+                                    unverifiable, scan, oldEvaluation, preview)));
+                    });
             });
     }
 
@@ -220,6 +229,12 @@ public class HealthCheckService {
         warning.setStatus(status);
         warning.setChangedFields(changedFields);
         return warning;
+    }
+
+    private static HealthCheckIssue scanFailure(RecordRef error) {
+        var label = ReferenceScanService.recordLabel(error);
+        return new HealthCheckIssue(label, "*", HealthCheckCode.REFERENCE_SCAN_FAILED,
+            MSG_REFERENCE_SCAN_FAILED + "：" + label);
     }
 
     private static HealthCheckWarning scanScopeWarning(boolean rewriteReferences) {
@@ -351,9 +366,10 @@ public class HealthCheckService {
         var policyMissing = new ArrayList<String>();
         var policyCache = new LinkedHashMap<String, Boolean>();
         var sharedCache = cleanupService.newSharedObjectCache();
+        boolean scanErrors = scan.hasErrors();
         return Flux.fromIterable(transferred)
             .concatMap(item -> classifyCleanup(job, item, rewrite, scan.matchedOwners(),
-                policyCache, sharedCache))
+                scanErrors, policyCache, sharedCache))
             .collectList()
             .map(classes -> {
                 for (var classification : classes) {
@@ -374,7 +390,7 @@ public class HealthCheckService {
     }
 
     private Mono<CleanupClassification> classifyCleanup(MigrationJob job, MigrationItem item,
-        boolean rewrite, java.util.Set<String> matchedOwners,
+        boolean rewrite, java.util.Set<String> matchedOwners, boolean scanErrors,
         Map<String, Boolean> policyCache,
         AttachmentCleanupService.SharedObjectCache sharedCache) {
         var spec = item.getSpec();
@@ -382,7 +398,7 @@ public class HealthCheckService {
         if (Texts.isBlank(attachmentName)) {
             return Mono.just(CleanupClassification.none());
         }
-        if (rewrite && matchedOwners.contains(itemName(item))) {
+        if (rewrite && (scanErrors || matchedOwners.contains(itemName(item)))) {
             return Mono.just(new CleanupClassification(attachmentName,
                 CleanupKind.RETAIN_REFERENCED));
         }

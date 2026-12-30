@@ -1,6 +1,7 @@
 package cn.litx.storagemigrator.job;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -18,6 +19,7 @@ import cn.litx.storagemigrator.model.LockPurpose;
 import cn.litx.storagemigrator.model.OldAttachmentCleanupState;
 import cn.litx.storagemigrator.model.OldAttachmentDisposition;
 import cn.litx.storagemigrator.model.PolicyConstraints;
+import cn.litx.storagemigrator.model.RecordRef;
 import cn.litx.storagemigrator.model.SourceSnapshot;
 import cn.litx.storagemigrator.model.TargetCleanupState;
 import cn.litx.storagemigrator.model.TargetPolicySnapshot;
@@ -328,6 +330,53 @@ class CleanupRetryRunnerTest {
         verify(cleanupService).cleanupOldAttachmentChecked(eq("source"), eq("old-item-1"), any());
         assertThat(item.getStatus().getOldAttachmentCleanupState())
             .isEqualTo(OldAttachmentCleanupState.DELETED);
+    }
+
+    @Test
+    void scanErrorAbortsCleanupRetryAndRetainsAttachments() {
+        var job = job(JobPhase.COMPLETED);
+        job.getSpec().getOptions().setRewriteReferences(true);
+        var oldItem = oldRetryItem("item-1", OldAttachmentCleanupState.CLEANUP_FAILED);
+        var newItem = item("item-2", "old-2", UploadState.TRANSFERRED,
+            TargetCleanupState.PENDING, "new-2");
+        when(referenceScanService.scanByName(any())).thenReturn(Mono.just(
+            new ReferenceScanService.ScanResult(List.of(),
+                List.of(new RecordRef("content.halo.run", "v1alpha1", "Post", "post-1")),
+                Set.of())));
+
+        assertThatThrownBy(() -> runner.cleanupOnce("job-1", false, "admin").block())
+            .hasMessageContaining("引用扫描失败");
+
+        verify(cleanupService, never()).cleanupNewAttachmentChecked(anyString(), anyString(), any());
+        verify(cleanupService, never()).cleanupOldAttachmentChecked(anyString(), anyString(), any());
+        assertThat(newItem.getStatus().getTargetCleanupState())
+            .isEqualTo(TargetCleanupState.PENDING);
+        assertThat(oldItem.getStatus().getOldAttachmentCleanupState())
+            .isEqualTo(OldAttachmentCleanupState.CLEANUP_FAILED);
+    }
+
+    @Test
+    void includeRetainedReferencedScanErrorAbortsAndRetainsAttachments() {
+        var job = job(JobPhase.COMPLETED);
+        job.getSpec().getOptions().setRewriteReferences(true);
+        var oldItem = oldRetryItem("item-1", OldAttachmentCleanupState.RETAINED_REFERENCED);
+        var newItem = item("item-2", "old-2", UploadState.TRANSFERRED,
+            TargetCleanupState.RETAINED_REFERENCED, "new-2");
+        newItem.getStatus().setNewPermalink("/upload/new-2.png");
+        when(referenceScanService.scanByName(any())).thenReturn(Mono.just(
+            new ReferenceScanService.ScanResult(List.of(),
+                List.of(new RecordRef("content.halo.run", "v1alpha1", "Post", "post-1")),
+                Set.of())));
+
+        assertThatThrownBy(() -> runner.cleanupOnce("job-1", true, "admin").block())
+            .hasMessageContaining("引用扫描失败");
+
+        verify(cleanupService, never()).cleanupOldAttachmentChecked(anyString(), anyString(), any());
+        verify(cleanupService, never()).cleanupNewAttachmentChecked(anyString(), anyString(), any());
+        assertThat(oldItem.getStatus().getOldAttachmentCleanupState())
+            .isEqualTo(OldAttachmentCleanupState.RETAINED_REFERENCED);
+        assertThat(newItem.getStatus().getTargetCleanupState())
+            .isEqualTo(TargetCleanupState.RETAINED_REFERENCED);
     }
 
     @Test

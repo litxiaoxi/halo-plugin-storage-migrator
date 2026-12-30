@@ -1,6 +1,7 @@
 package cn.litx.storagemigrator.confirm;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -20,6 +21,7 @@ import cn.litx.storagemigrator.job.TransferProgressService;
 import cn.litx.storagemigrator.model.JobPhase;
 import cn.litx.storagemigrator.model.LockPurpose;
 import cn.litx.storagemigrator.model.OldAttachmentCleanupState;
+import cn.litx.storagemigrator.model.RecordRef;
 import cn.litx.storagemigrator.model.SourceSnapshot;
 import cn.litx.storagemigrator.model.TargetCleanupState;
 import cn.litx.storagemigrator.model.UploadState;
@@ -203,6 +205,25 @@ class CleaningRunnerTest {
         assertThat(itemTwo.getStatus().getOldAttachmentCleanupState())
             .isEqualTo(OldAttachmentCleanupState.RETAINED_REFERENCED);
         assertThat(job.getStatus().getPhase()).isEqualTo(JobPhase.COMPLETED);
+    }
+
+    @Test
+    void scanErrorAbortsPassAndRetainsOldAttachments() {
+        var job = job(JobPhase.CLEANING, true);
+        var item = item(OldAttachmentCleanupState.PENDING_CLEANUP);
+        when(referenceScanService.scanByName(any())).thenReturn(Mono.just(
+            new ReferenceScanService.ScanResult(List.of(),
+                List.of(new RecordRef("content.halo.run", "v1alpha1", "Post", "post-1")),
+                Set.of())));
+
+        assertThatThrownBy(() -> runner.processOnce("job-1").block())
+            .hasMessageContaining("引用扫描失败");
+
+        assertThat(item.getStatus().getOldAttachmentCleanupState())
+            .isEqualTo(OldAttachmentCleanupState.PENDING_CLEANUP);
+        verify(cleanupService, never()).cleanupOldAttachmentChecked(anyString(), anyString(), any());
+        assertThat(job.getStatus().getPhase()).isEqualTo(JobPhase.CLEANING);
+        verify(lockService, never()).releaseBestEffort(anyString(), any(LockPurpose.class));
     }
 
     @Test

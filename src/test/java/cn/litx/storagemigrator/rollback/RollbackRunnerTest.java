@@ -1,6 +1,7 @@
 package cn.litx.storagemigrator.rollback;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -23,6 +24,7 @@ import cn.litx.storagemigrator.job.UrlLedgerService;
 import cn.litx.storagemigrator.match.UrlReplacer;
 import cn.litx.storagemigrator.model.JobPhase;
 import cn.litx.storagemigrator.model.LockPurpose;
+import cn.litx.storagemigrator.model.RecordRef;
 import cn.litx.storagemigrator.model.RewriteItemState;
 import cn.litx.storagemigrator.model.RollbackWarning;
 import cn.litx.storagemigrator.model.SourceCheck;
@@ -353,6 +355,34 @@ class RollbackRunnerTest {
         assertThat(status.getPhase()).isEqualTo(JobPhase.ROLLED_BACK);
         assertThat(status.getFinishedAt()).isNotNull();
         verify(lockService).releaseBestEffort("job-1", LockPurpose.MIGRATION);
+    }
+
+    @Test
+    void rollbackCleaningScanErrorAbortsPassAndRetainsNewAttachments() {
+        job(JobPhase.ROLLBACK_CLEANING);
+        var referenced = item("item-1", UploadState.TRANSFERRED);
+        referenced.getStatus().setNewAttachmentName("new-1");
+        referenced.getStatus().setNewPermalink("/upload/new-1.png");
+        referenced.getStatus().setTargetCleanupState(TargetCleanupState.PENDING);
+        var cleanable = item("item-2", UploadState.TRANSFERRED);
+        cleanable.getStatus().setNewAttachmentName("new-2");
+        cleanable.getStatus().setNewPermalink("/upload/new-2.png");
+        cleanable.getStatus().setTargetCleanupState(TargetCleanupState.PENDING);
+        when(referenceScanService.scanByName(any())).thenReturn(Mono.just(
+            new ReferenceScanService.ScanResult(List.of(),
+                List.of(new RecordRef("content.halo.run", "v1alpha1", "Post", "post-1")),
+                Set.of())));
+
+        assertThatThrownBy(() -> runner.processOnce("job-1").block())
+            .hasMessageContaining("引用扫描失败");
+
+        assertThat(referenced.getStatus().getTargetCleanupState())
+            .isEqualTo(TargetCleanupState.PENDING);
+        assertThat(cleanable.getStatus().getTargetCleanupState())
+            .isEqualTo(TargetCleanupState.PENDING);
+        verify(cleanupService, never()).cleanupNewAttachmentChecked(anyString(), anyString(), any());
+        assertThat(jobRef.get().getStatus().getPhase()).isEqualTo(JobPhase.ROLLBACK_CLEANING);
+        verify(lockService, never()).releaseBestEffort(anyString(), any());
     }
 
     @Test

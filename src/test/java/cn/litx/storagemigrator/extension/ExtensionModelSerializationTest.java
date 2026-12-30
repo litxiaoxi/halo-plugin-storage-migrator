@@ -403,7 +403,8 @@ class ExtensionModelSerializationTest {
         assertThat(names(VerifyStatus.values())).containsExactly("VERIFIED", "UNVERIFIABLE");
         assertThat(names(RewriteConflictReason.values())).containsExactly("MODIFIED", "MISSING", "NOT_STRING");
         assertThat(names(HealthCheckCode.values())).containsExactly(
-            "NEW_ATTACHMENT_MISSING", "NEW_URL_UNREACHABLE", "NEW_URL_CONTENT_MISMATCH", "NEW_URL_UNVERIFIABLE");
+            "NEW_ATTACHMENT_MISSING", "NEW_URL_UNREACHABLE", "NEW_URL_CONTENT_MISMATCH",
+            "NEW_URL_UNVERIFIABLE", "REFERENCE_SCAN_FAILED");
         assertThat(names(HealthCheckWarningKind.values())).containsExactly(
             "RESIDUAL_REFERENCE", "OLD_ATTACHMENT_CHANGED", "SCAN_SCOPE");
     }

@@ -233,7 +233,9 @@ public class CleaningRunner {
             return Mono.just(Set.of());
         }
         return referenceScanService.scanByName(urlsByItem)
-            .map(ReferenceScanService.ScanResult::matchedOwners);
+            .flatMap(scan -> scan.hasErrors()
+                ? Mono.error(ReferenceScanService.scanFailed(scan))
+                : Mono.just(scan.matchedOwners()));
     }
 
     private static boolean isPendingOldCleanup(MigrationItem item) {

@@ -13,6 +13,7 @@ import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -103,6 +104,20 @@ class ReferenceScanServiceTest {
         assertThat(result.referenced()).isTrue();
         assertThat(result.matchedOwners()).containsExactlyInAnyOrder("item-1", "item-2");
         assertThat(result.errors()).hasSize(1);
+    }
+
+    @Test
+    void scanErrorsAreReportedAndProduceScanFailedError() {
+        var result = new ReferenceScanService.ScanResult(List.of(),
+            List.of(new RecordRef("content.halo.run", "v1alpha1", "Post", "bad")), Set.of());
+
+        assertThat(result.hasErrors()).isTrue();
+        assertThat(result.referenced()).isFalse();
+        assertThat(ReferenceScanService.scanFailed(result).getMessage())
+            .contains("引用扫描失败")
+            .contains("content.halo.run/v1alpha1/Post/bad");
+        assertThat(new ReferenceScanService.ScanResult(List.of(), List.of(), Set.of())
+            .hasErrors()).isFalse();
     }
 
     @Test

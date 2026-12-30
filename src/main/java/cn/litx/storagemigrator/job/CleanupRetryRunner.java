@@ -300,7 +300,9 @@ public class CleanupRetryRunner {
             return Mono.just(Set.of());
         }
         return referenceScanService.scanByName(urlsByItem)
-            .map(ReferenceScanService.ScanResult::matchedOwners)
+            .flatMap(scan -> scan.hasErrors()
+                ? Mono.error(ReferenceScanService.scanFailed(scan))
+                : Mono.just(scan.matchedOwners()))
             .defaultIfEmpty(Set.of());
     }
 

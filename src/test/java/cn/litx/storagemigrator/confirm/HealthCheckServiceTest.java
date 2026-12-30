@@ -368,6 +368,30 @@ class HealthCheckServiceTest {
     }
 
     @Test
+    void referenceScanErrorsBlockConfirmationAndRetainPreview() {
+        job(JobPhase.AWAITING_CONFIRM, true);
+        item();
+        when(referenceScanService.scanByName(any())).thenReturn(Mono.just(
+            new ReferenceScanService.ScanResult(List.of(),
+                List.of(new RecordRef("content.halo.run", "v1alpha1", "Post", "post-1")),
+                java.util.Set.of())));
+
+        var result = service.healthCheck("job-1").block();
+
+        assertThat(result).isNotNull();
+        assertThat(result.isPassed()).isFalse();
+        assertThat(result.getFailures()).anySatisfy(failure -> {
+            assertThat(failure.getCode()).isEqualTo(HealthCheckCode.REFERENCE_SCAN_FAILED);
+            assertThat(failure.getItemName()).contains("post-1");
+            assertThat(failure.getAttachmentName()).isNotBlank();
+            assertThat(failure.getReason()).contains("引用状态未知");
+        });
+        assertThat(result.getCleanupPreview().getEstimatedDelete()).isEmpty();
+        assertThat(result.getCleanupPreview().getEstimatedRetainReferenced())
+            .containsExactly("old-1");
+    }
+
+    @Test
     void rewriteDisabledPreviewDeletesAllAndNotesOldLinksBreak() {
         job(JobPhase.AWAITING_CONFIRM, false);
         item();

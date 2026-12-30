@@ -552,7 +552,7 @@
    - 未记录新附件名、新附件记录不存在或不属于目标策略 → 硬失败 `NEW_ATTACHMENT_MISSING`；
    - 新永久链接为空 → 不可验证 `NEW_URL_UNVERIFIABLE`（“新附件缺少永久链接”）；无法解析为绝对地址 → 不可验证；
    - 对新链接执行 HEAD/Range 校验：`REACHABLE` 时比较期望大小（任务快照优先，否则读旧附件）与内容类型，不一致 → 硬失败 `NEW_URL_CONTENT_MISMATCH`；`UNREACHABLE` 且状态码为 404/410 → 硬失败 `NEW_URL_UNREACHABLE`；其余不可验证 → `NEW_URL_UNVERIFIABLE`。
-3. 二次扫描残留引用：以全部已转存项旧附件的源永久链接与缩略图为目标，扫描全部非排除记录，命中记录作为 `residualReferences` 并各生成 `RESIDUAL_REFERENCE` 警告。
+3. 二次扫描残留引用：以全部已转存项旧附件的源永久链接与缩略图为目标，扫描全部非排除记录，命中记录作为 `residualReferences` 并各生成 `RESIDUAL_REFERENCE` 警告。扫描存在读取失败（整模型或单条记录读取失败）时视为引用状态未知：每条失败产生硬失败 `REFERENCE_SCAN_FAILED`（阻止确认），开启改写时清理预览将全部旧附件按 `RETAIN_REFERENCED` 处理。
 4. 旧附件变化检查：对全部已转存项按 3.11 规则检查旧附件，非 `OK` 记入 `oldAttachmentChanges` 与 `OLD_ATTACHMENT_CHANGED` 警告。
 5. 追加 `SCAN_SCOPE` 警告（开启改写与未开启改写两种说明文本，提醒扫描边界）。
 6. 生成清理预览：对每个已转存项分类其旧附件（仅在开启改写时应用引用保留）：
@@ -587,7 +587,7 @@
 
 1. 仅处理 `CLEANING` 阶段；列出附件项，筛选 `TRANSFERRED` 且 `oldAttachmentCleanupState=PENDING_CLEANUP` 的项；每项处理前再次确认任务仍处于 `CLEANING`。
 2. 逐项清理：
-   - 开启改写：先对该项旧附件的源永久链接与缩略图做零引用扫描（全部非排除记录）；仍有引用 → 置 `RETAINED_REFERENCED`（保留，不删除）。
+   - 开启改写：先对该项旧附件的源永久链接与缩略图做零引用扫描（全部非排除记录）；仍有引用 → 置 `RETAINED_REFERENCED`（保留，不删除）；扫描存在读取失败 → 引用状态未知，整轮抛出异常中止（不修改任何项、不删除附件，稍后重试）。
    - 无引用或未开启改写：调用 `cleanupOldAttachmentChecked`（2.6）→ 结果 `DELETED` / `RETAINED_SHARED_OBJECT` / `CLEANUP_FAILED`（`OLD_POLICY_MISSING` 或删除失败原因）。
    - 清理过程异常 → 置 `CLEANUP_FAILED`（`cleanup_failed: 原因`）。
    - 回写状态/错误时仅当仍为 `TRANSFERRED` 且 `PENDING_CLEANUP`，避免覆盖并发结果。
@@ -620,6 +620,7 @@
    - 若任务开启改写，或该项原状态为 `RETAINED_REFERENCED`：先对源永久链接/缩略图重新做零引用扫描，被引用 → 保持 `RETAINED_REFERENCED`；否则调用 `cleanupOldAttachmentChecked`；
    - 否则直接调用 `cleanupOldAttachmentChecked`；
    - 仅当项仍 `TRANSFERRED` 且旧清理状态与本次读取前一致时回写结果。
+   - 引用扫描存在读取失败（整模型或单条记录读取失败）→ 引用状态未知，整轮中止，不删除任何附件、不修改任何清理状态（保留待下次重试）。
 5. **`ABORTED` 注解残留清理**：目标策略中带 `migration-job=本任务`、不属于已转存新附件且未被上面步骤处理的附件，按 `migrated-from` 分组逐个 `cleanupNewAttachmentChecked` 删除；能找到对应非 `TRANSFERRED` 项且旧附件名匹配时，把结果归属回写该项（补记新附件名与清理状态）。
 6. 每轮结束后重算任务派生计数并刷新 `lastProgressAt`；清理完成后释放临时锁；任务阶段保持原终态不变。
 
@@ -703,7 +704,7 @@
 
 1. 对每个 `TRANSFERRED` 项，若 `targetCleanupState` 为 `null`/`NONE`/`PENDING` 则执行清理（每项前确认任务仍处于 `ROLLBACK_CLEANING`）：
    - 新附件名为空 → `CLEANED`；
-   - 以新永久链接 + 新缩略图为目标做零引用扫描；仍被引用 → `RETAINED_REFERENCED`；
+   - 以新永久链接 + 新缩略图为目标做零引用扫描；仍被引用 → `RETAINED_REFERENCED`；扫描存在读取失败（整模型或单条记录读取失败）→ 引用状态未知，整轮中止（不清理任何附件、阶段保持 `ROLLBACK_CLEANING`，稍后重试）；
    - 否则调用 `cleanupNewAttachmentChecked`（共享对象保护）→ `CLEANED`/`FAILED`/`RETAINED_SHARED_OBJECT` 与错误；
    - 仅在清理状态仍为待清理时回写，异常仅记录不中断其它项。
 2. 全部项处理后重新列举项，乐观更新任务为 `ROLLED_BACK`（`finishedAt`、重算计数、清暂停），释放 `MIGRATION` 锁，关闭进度并重置协调状态。清理失败/保留项可通过终态 `cleanup-retry` 重试。
