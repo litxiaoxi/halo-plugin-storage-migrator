@@ -465,6 +465,15 @@ public class HealthCheckService {
                         return policyAvailability(sourcePolicy, policyCache)
                             .map(available -> new CleanupClassification(attachmentName,
                                 available ? CleanupKind.DELETE : CleanupKind.POLICY_MISSING));
+                    })
+                    // Shared object status could not be confirmed: retain instead of
+                    // failing the whole health check (matches cleanup retention rules).
+                    .onErrorResume(error -> {
+                        log.warn("Shared storage object check failed during health check for "
+                                + "attachment {}: {}", attachmentName,
+                            ErrorClassification.safeReason(error));
+                        return Mono.just(new CleanupClassification(attachmentName,
+                            CleanupKind.RETAIN_SHARED));
                     });
             });
     }

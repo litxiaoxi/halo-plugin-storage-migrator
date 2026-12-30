@@ -596,6 +596,60 @@ describe("JobDetailView", () => {
     expect(byTestId(wrapper, "confirm-modal").exists()).toBe(false);
   });
 
+  it("ignores a stale health check after closing and reopening the confirm modal", async () => {
+    api.getJob.mockResolvedValue(
+      jobDetail("job-1", {
+        phase: "AWAITING_CONFIRM",
+        rewriteReferences: true,
+        items: [itemDetail("item-1")],
+      })
+    );
+    const resolvers: Array<(value: ReturnType<typeof healthCheckResult>) => void> = [];
+    api.healthCheck.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvers.push(resolve);
+        })
+    );
+
+    const { wrapper } = await mountDetail();
+    await byTestId(wrapper, "job-confirm").trigger("click");
+    await flushPromises();
+    expect(byTestId(wrapper, "confirm-checking").exists()).toBe(true);
+
+    await buttonByText(wrapper, "暂不确认")!.trigger("click");
+    await flushPromises();
+    expect(byTestId(wrapper, "confirm-modal").exists()).toBe(false);
+    expect(byTestId(wrapper, "confirm-checking").exists()).toBe(false);
+
+    await byTestId(wrapper, "job-confirm").trigger("click");
+    await flushPromises();
+    expect(api.healthCheck).toHaveBeenCalledTimes(2);
+    expect(byTestId(wrapper, "confirm-checking").exists()).toBe(true);
+
+    resolvers[0]!(
+      healthCheckResult({
+        passed: false,
+        failures: [
+          {
+            itemName: "item-1",
+            attachmentName: "att-item-1",
+            code: "NEW_URL_UNREACHABLE",
+            reason: "404 Not Found",
+          },
+        ],
+      })
+    );
+    await flushPromises();
+    expect(byTestId(wrapper, "confirm-checking").exists()).toBe(true);
+    expect(byTestId(wrapper, "health-failures").exists()).toBe(false);
+
+    resolvers[1]!(healthCheckResult());
+    await flushPromises();
+    expect(byTestId(wrapper, "confirm-checking").exists()).toBe(false);
+    expect(byTestId(wrapper, "health-passed-tag").exists()).toBe(true);
+  });
+
   it("blocks confirm on health check failures and requires acks before confirming", async () => {
     const base = jobDetail("job-1", {
       phase: "AWAITING_CONFIRM",

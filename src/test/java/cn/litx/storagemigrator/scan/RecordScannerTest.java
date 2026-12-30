@@ -32,6 +32,36 @@ class RecordScannerTest {
             .build(Map.of("att-1", List.of("https://site.example.com/upload/a.jpg"))));
 
     @Test
+    void pagedScanReadsRawRecordsSoUndeclaredFieldsAreNotDropped() {
+        var schemeManager = mock(SchemeManager.class);
+        var client = mock(ReactiveExtensionClient.class);
+        var configMapScheme = Scheme.buildFromType(ConfigMap.class);
+        when(schemeManager.schemes()).thenReturn(List.of(configMapScheme));
+        when(client.listNamesBy(eq(ConfigMap.class), any(ListOptions.class),
+            any(run.halo.app.extension.PageRequest.class)))
+            .thenReturn(Mono.just(new run.halo.app.extension.ListResult<>(
+                1, 100, 1, List.of("cm-1"))));
+        var recordData = new LinkedHashMap<String, Object>();
+        recordData.put("apiVersion", "v1alpha1");
+        recordData.put("kind", "ConfigMap");
+        recordData.put("metadata", Map.of("name", "cm-1"));
+        recordData.put("data", Map.of("note", "see https://site.example.com/upload/a.jpg"));
+        GroupVersionKind configMapGvk = configMapScheme.groupVersionKind();
+        when(client.fetch(eq(configMapGvk), eq("cm-1")))
+            .thenReturn(Mono.just(new Unstructured(recordData)));
+
+        var outcomes = new RecordScanner(schemeManager, client)
+            .scanPaged(MATCHER, 100)
+            .collectList()
+            .block();
+
+        assertThat(outcomes).hasSize(1);
+        assertThat(outcomes.get(0).hasHit()).isTrue();
+        assertThat(outcomes.get(0).hit().fields()).extracting(FieldHit::path)
+            .containsExactly("/data/note");
+    }
+
+    @Test
     void scansReadableModelsAndSkipsExcludedRecordsAndModels() {
         var schemeManager = mock(SchemeManager.class);
         var client = mock(ReactiveExtensionClient.class);

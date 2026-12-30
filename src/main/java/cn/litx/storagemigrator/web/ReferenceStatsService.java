@@ -37,6 +37,9 @@ public class ReferenceStatsService {
     /** Upper bound for one user-triggered statistics scan. */
     public static final Duration SCAN_TIMEOUT = Duration.ofSeconds(60);
 
+    /** Maximum attachment names accepted by one statistics request. */
+    public static final int MAX_ATTACHMENT_NAMES = 10_000;
+
     private static final int MAX_CACHE_ENTRIES = 32;
 
     private static final int SCAN_PAGE_SIZE = 100;

@@ -26,6 +26,8 @@ import run.halo.app.extension.ReactiveExtensionClient;
 @RequiredArgsConstructor
 public class MigrationSelectionService {
 
+    private static final int ATTACHMENT_FETCH_CONCURRENCY = 8;
+
     private final ReactiveExtensionClient client;
     private final PolicyService policyService;
     private final AttachmentUrlService urlService;
@@ -33,6 +35,51 @@ public class MigrationSelectionService {
 
     public Mono<Selection> resolve(String sourcePolicyName, String targetPolicyName,
         List<String> rawAttachmentNames) {
+        return validatePolicyNames(sourcePolicyName, targetPolicyName)
+            .flatMap(pair -> {
+                if (rawAttachmentNames == null || rawAttachmentNames.isEmpty()) {
+                    return Mono.<Selection>error(MigrationException.requestInvalid(
+                        "attachmentNames", "must_not_be_empty"));
+                }
+                var unique = new java.util.LinkedHashSet<String>();
+                for (var raw : rawAttachmentNames) {
+                    var trimmed = Texts.trimToNull(raw);
+                    if (trimmed == null) {
+                        return Mono.<Selection>error(MigrationException.requestInvalid(
+                            "attachmentNames", "contains_blank"));
+                    }
+                    unique.add(trimmed);
+                }
+                return resolvePolicies(pair, Flux.fromIterable(unique));
+            });
+    }
+
+    /**
+     * Resolves a selection whose attachment names are streamed from storage
+     * (for example a finalized selection snapshot). Names are expected to be
+     * unique; they are never materialized as a whole list here.
+     */
+    public Mono<Selection> resolveStreaming(String sourcePolicyName,
+        String targetPolicyName, Flux<String> rawAttachmentNames) {
+        return validatePolicyNames(sourcePolicyName, targetPolicyName)
+            .flatMap(pair -> {
+                if (rawAttachmentNames == null) {
+                    return Mono.<Selection>error(MigrationException.requestInvalid(
+                        "attachmentNames", "must_not_be_empty"));
+                }
+                var names = rawAttachmentNames.concatMap(raw -> {
+                    var trimmed = Texts.trimToNull(raw);
+                    return trimmed == null
+                        ? Flux.<String>error(MigrationException.requestInvalid(
+                            "attachmentNames", "contains_blank"))
+                        : Flux.just(trimmed);
+                });
+                return resolvePolicies(pair, names);
+            });
+    }
+
+    private Mono<PolicyPair> validatePolicyNames(String sourcePolicyName,
+        String targetPolicyName) {
         var sourceName = Texts.trimToNull(sourcePolicyName);
         if (sourceName == null) {
             return Mono.error(MigrationException.requestInvalid(
@@ -47,52 +94,55 @@ public class MigrationSelectionService {
             return Mono.error(MigrationException.requestInvalid(
                 "targetPolicyName", "must_differ_from_source"));
         }
-        if (rawAttachmentNames == null || rawAttachmentNames.isEmpty()) {
-            return Mono.error(MigrationException.requestInvalid(
-                "attachmentNames", "must_not_be_empty"));
-        }
-        var names = new ArrayList<String>();
-        for (var raw : rawAttachmentNames) {
-            var trimmed = Texts.trimToNull(raw);
-            if (trimmed == null) {
-                return Mono.error(MigrationException.requestInvalid(
-                    "attachmentNames", "contains_blank"));
-            }
-            if (!names.contains(trimmed)) {
-                names.add(trimmed);
-            }
-        }
-        return policyService.resolve(sourceName)
-            .flatMap(sourcePolicy -> policyService.resolve(targetName)
-                .flatMap(targetPolicy -> loadAttachments(names)
-                    .flatMap(attachments -> validateOwnership(attachments, sourceName)
-                        .then(urlService.listAllAttachments()
-                            .flatMap(allAttachments -> lineageService
-                                .buildCatalog(attachments, allAttachments)
-                                .flatMap(catalog -> checkConflicts(catalog)
-                                    .thenReturn(new Selection(
-                                        sourceName, targetName, sourcePolicy, targetPolicy,
-                                        attachments, allAttachments, catalog,
-                                        new UrlPatternBuilder(urlService.siteOrigin())))))))));
+        return Mono.just(new PolicyPair(sourceName, targetName));
     }
 
-    private Mono<List<Attachment>> loadAttachments(List<String> names) {
-        return Flux.fromIterable(names)
-            .concatMap(name -> client.fetch(Attachment.class, name)
+    private Mono<Selection> resolvePolicies(PolicyPair pair, Flux<String> attachmentNames) {
+        return policyService.resolve(pair.sourceName())
+            .flatMap(sourcePolicy -> policyService.resolve(pair.targetName())
+                .flatMap(targetPolicy -> loadAttachments(attachmentNames)
+                    .flatMap(attachments -> {
+                        if (attachments.isEmpty()) {
+                            return Mono.<Selection>error(MigrationException.requestInvalid(
+                                "attachmentNames", "must_not_be_empty"));
+                        }
+                        return validateOwnership(attachments, pair.sourceName())
+                            .then(urlService.listAllAttachments()
+                                .flatMap(allAttachments -> lineageService
+                                    .buildCatalog(attachments, allAttachments)
+                                    .flatMap(catalog -> checkConflicts(catalog)
+                                        .thenReturn(new Selection(
+                                            pair.sourceName(), pair.targetName(),
+                                            sourcePolicy, targetPolicy, attachments,
+                                            allAttachments, catalog,
+                                            new UrlPatternBuilder(urlService.siteOrigin()))))));
+                    })));
+    }
+
+    private Mono<List<Attachment>> loadAttachments(Flux<String> names) {
+        return names.flatMapSequential(name -> client.fetch(Attachment.class, name)
                 .map(Optional::of)
-                .defaultIfEmpty(Optional.empty()))
+                .defaultIfEmpty(Optional.empty())
+                .map(optional -> new NamedAttachment(name, optional)),
+            ATTACHMENT_FETCH_CONCURRENCY)
             .collectList()
-            .flatMap(optionals -> {
-                var attachments = new ArrayList<Attachment>();
-                for (int i = 0; i < optionals.size(); i++) {
-                    var attachment = optionals.get(i).orElse(null);
-                    if (attachment == null) {
-                        return Mono.error(MigrationException.attachmentNotFound(names.get(i)));
+            .flatMap(loaded -> {
+                var attachments = new ArrayList<Attachment>(loaded.size());
+                for (var entry : loaded) {
+                    if (entry.optional().isEmpty()) {
+                        return Mono.error(MigrationException.attachmentNotFound(
+                            entry.name()));
                     }
-                    attachments.add(attachment);
+                    attachments.add(entry.optional().get());
                 }
                 return Mono.just(attachments);
             });
+    }
+
+    private record PolicyPair(String sourceName, String targetName) {
+    }
+
+    private record NamedAttachment(String name, Optional<Attachment> optional) {
     }
 
     private Mono<Void> validateOwnership(List<Attachment> attachments, String sourcePolicyName) {

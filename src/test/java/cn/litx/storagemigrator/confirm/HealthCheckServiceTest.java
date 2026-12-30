@@ -449,4 +449,18 @@ class HealthCheckServiceTest {
             .containsExactly("old-1");
         assertThat(missing.getCleanupPreview().getEstimatedDelete()).isEmpty();
     }
+
+    @Test
+    void sharedObjectCheckFailureRetainsPreviewInsteadOfFailingHealthCheck() {
+        job(JobPhase.AWAITING_CONFIRM, false);
+        item();
+        when(cleanupService.sharedStorageObject(eq("source"), any(), any()))
+            .thenReturn(Mono.error(new IllegalStateException("shared index failed")));
+
+        var result = service.evaluate(jobRef.get(), items).block().result();
+
+        assertThat(result.getCleanupPreview().getEstimatedRetainSharedObject())
+            .containsExactly("old-1");
+        assertThat(result.getCleanupPreview().getEstimatedDelete()).isEmpty();
+    }
 }

@@ -6,9 +6,7 @@ import cn.litx.storagemigrator.web.PreviewService;
 import cn.litx.storagemigrator.web.dto.AttachmentImpact;
 import cn.litx.storagemigrator.web.dto.ModelRecordCount;
 import cn.litx.storagemigrator.web.dto.PrecheckRequest;
-import cn.litx.storagemigrator.web.dto.PreviewOptions;
 import cn.litx.storagemigrator.web.dto.PreviewRecord;
-import cn.litx.storagemigrator.web.dto.PreviewRequest;
 import cn.litx.storagemigrator.web.dto.PreviewResponse;
 import cn.litx.storagemigrator.web.dto.PreviewSummary;
 import cn.litx.storagemigrator.web.dto.ScanErrorView;
@@ -41,8 +39,13 @@ public class AnalysisWorker {
 
     static final int BATCH_SIZE = 20;
     static final Duration PRECHECK_BATCH_TIMEOUT = Duration.ofSeconds(45);
-    static final Duration PREVIEW_BATCH_TIMEOUT = Duration.ofSeconds(120);
+    /**
+     * Overall preview budget including selection resolution; the record scan
+     * itself is bounded separately by {@link PreviewService#SCAN_TIMEOUT}.
+     */
+    static final Duration PREVIEW_TIMEOUT = Duration.ofMinutes(10);
     private static final Duration TICK = Duration.ofMillis(250);
+    private static final Duration PRUNE_INTERVAL = Duration.ofMinutes(10);
     private static final int RECORD_PAGE_SIZE = 50;
     private static final int IMPACT_PAGE_SIZE = 50;
     private static final int ERROR_PAGE_SIZE = 50;
@@ -53,6 +56,8 @@ public class AnalysisWorker {
     private final BackgroundTaskRegistry backgroundTasks;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicLong lastPruneAt =
+        new java.util.concurrent.atomic.AtomicLong(0);
     private volatile Disposable loop;
 
     public AnalysisWorker(AnalysisStore store, PrecheckService precheckService,
@@ -94,9 +99,28 @@ public class AnalysisWorker {
     }
 
     Mono<Void> step() {
-        return Mono.fromCallable(this::pickActive)
+        return Mono.fromCallable(() -> {
+                pruneIfDue();
+                return pickActive();
+            })
             .subscribeOn(Schedulers.boundedElastic())
             .flatMap(task -> task == null ? Mono.<Void>empty() : process(task));
+    }
+
+    private void pruneIfDue() {
+        long now = System.currentTimeMillis();
+        long last = lastPruneAt.get();
+        if (now - last < PRUNE_INTERVAL.toMillis()) {
+            return;
+        }
+        if (!lastPruneAt.compareAndSet(last, now)) {
+            return;
+        }
+        try {
+            store.pruneExpired(AnalysisStore.RETENTION);
+        } catch (RuntimeException error) {
+            log.warn("Analysis cleanup failed: {}", error.getClass().getSimpleName());
+        }
     }
 
     private AnalysisModels.TaskMeta pickActive() {
@@ -231,17 +255,21 @@ public class AnalysisWorker {
     /**
      * Runs one preview scan over the complete selection. A single site scan
      * covers every selected attachment, so a selection of any size performs
-     * the same number of record reads as a one-shot preview.
+     * the same number of record reads as a one-shot preview. Attachment names
+     * are streamed from the selection snapshot instead of being materialized.
      */
     private Mono<Void> runPreview(String taskId) {
         return Mono.fromCallable(() -> preparePreview(taskId))
             .subscribeOn(Schedulers.boundedElastic())
-            .flatMap(request -> {
-                if (request == null) {
+            .flatMap(start -> {
+                if (start == null) {
                     return Mono.empty();
                 }
-                return previewService.previewSelection(request)
-                    .timeout(PREVIEW_BATCH_TIMEOUT)
+                Flux<String> names = Flux.defer(
+                    () -> store.selectionNameStream(start.selectionId()));
+                return previewService.previewSelection(start.sourcePolicyName(),
+                        start.targetPolicyName(), names, true)
+                    .timeout(PREVIEW_TIMEOUT)
                     .publishOn(Schedulers.boundedElastic())
                     .doOnNext(response -> commitPreview(taskId, response))
                     .then();
@@ -249,11 +277,11 @@ public class AnalysisWorker {
     }
 
     /**
-     * Clears results from a previous failed/cancelled attempt and builds the
-     * whole-selection preview request. Returns {@code null} when the task was
-     * cancelled before it started.
+     * Clears results from a previous failed/cancelled attempt and returns what
+     * the whole-selection preview needs to start. Returns {@code null} when the
+     * task was cancelled before it started.
      */
-    private PreviewRequest preparePreview(String taskId) {
+    private PreviewStart preparePreview(String taskId) {
         return store.mutateTask(taskId, meta -> {
             if (isCancelled(meta)) {
                 return null;
@@ -268,14 +296,8 @@ public class AnalysisWorker {
             meta.setErrorPageCount(0);
             meta.setImpactPageCount(0);
             store.resetResults(taskId);
-            var request = new PreviewRequest();
-            request.setSourcePolicyName(meta.getSourcePolicyName());
-            request.setTargetPolicyName(meta.getTargetPolicyName());
-            request.setAttachmentNames(store.allSelectionNames(meta.getSelectionId()));
-            var options = new PreviewOptions();
-            options.setRewriteReferences(true);
-            request.setOptions(options);
-            return request;
+            return new PreviewStart(meta.getSourcePolicyName(), meta.getTargetPolicyName(),
+                meta.getSelectionId());
         });
     }
 
@@ -615,5 +637,9 @@ public class AnalysisWorker {
 
     private record BatchPlan(boolean done, List<String> names, int part,
                              int newOffset, int partSize) {
+    }
+
+    private record PreviewStart(String sourcePolicyName, String targetPolicyName,
+                                String selectionId) {
     }
 }

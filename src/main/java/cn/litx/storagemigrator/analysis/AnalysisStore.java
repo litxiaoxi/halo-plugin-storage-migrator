@@ -12,18 +12,21 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import reactor.core.publisher.Flux;
 
 /**
  * File-backed storage for the batched precheck/preview workflow.
@@ -32,15 +35,20 @@ import org.springframework.stereotype.Component;
  * result pages and merged preview records are append-only or written once, so
  * memory use does not depend on how many attachments a selection contains.
  */
+@Slf4j
 @Component
 public class AnalysisStore {
 
     private static final String TASK_FILE = "task.json";
     private static final String SELECTION_FILE = "selection.json";
+    private static final int LOCK_STRIPES = 64;
+
+    /** How long completed analyses and unreferenced selections are kept. */
+    public static final Duration RETENTION = Duration.ofHours(24);
 
     private final ObjectMapper mapper;
     private final Path root;
-    private final Map<String, Object> locks = new ConcurrentHashMap<>();
+    private final Object[] locks = new Object[LOCK_STRIPES];
 
     @org.springframework.beans.factory.annotation.Autowired
     public AnalysisStore(@Value("${halo.work-dir:./data}") String workDir) {
@@ -51,6 +59,9 @@ public class AnalysisStore {
     AnalysisStore(ObjectMapper mapper, Path root) {
         this.mapper = mapper;
         this.root = root;
+        for (int i = 0; i < locks.length; i++) {
+            locks[i] = new Object();
+        }
     }
 
     // ------------------------------------------------------------- selections
@@ -176,13 +187,17 @@ public class AnalysisStore {
         }
     }
 
-    public List<String> allSelectionNames(String id) {
-        var meta = selection(id);
-        var names = new ArrayList<String>(meta.getTotal());
-        for (int part = 1; part <= meta.getPartCount(); part++) {
-            names.addAll(selectionBatch(id, part, 0, Integer.MAX_VALUE));
-        }
-        return names;
+    /**
+     * Streams names part by part; the whole selection is never materialized.
+     * Parts are bounded by the append request size.
+     */
+    public Flux<String> selectionNameStream(String id) {
+        return Flux.defer(() -> {
+            var meta = selection(id);
+            return Flux.range(1, meta.getPartCount())
+                .concatMap(part -> Flux.defer(() ->
+                    Flux.fromIterable(selectionBatch(id, part, 0, Integer.MAX_VALUE))));
+        });
     }
 
     /** Streams names part by part; the whole selection is never materialized. */
@@ -428,6 +443,7 @@ public class AnalysisStore {
         var dir = taskDir(taskId);
         try {
             deleteRecursively(dir.resolve("records"));
+            deleteRecursively(dir.resolve("record-pages"));
             deleteRecursively(dir.resolve("errors"));
             deleteRecursively(dir.resolve("impacts"));
             deleteRecursively(dir.resolve("final"));
@@ -442,6 +458,149 @@ public class AnalysisStore {
             }
         } catch (IOException error) {
             throw new IllegalStateException("Failed to reset analysis results", error);
+        }
+    }
+
+    /**
+     * Removes terminal analyses and unreferenced selections older than the
+     * retention window so disk usage stays bounded over the plugin lifetime.
+     *
+     * @return number of removed task/selection directories
+     */
+    public int pruneExpired(Duration retention) {
+        var cutoff = Instant.now().minus(retention == null ? RETENTION : retention);
+        var referenced = new HashSet<String>();
+        var expiredTasks = new ArrayList<String>();
+        if (Files.isDirectory(tasksDir())) {
+            try (var stream = Files.list(tasksDir())) {
+                for (var dir : stream.filter(Files::isDirectory).toList()) {
+                    var file = dir.resolve(TASK_FILE);
+                    if (!Files.isRegularFile(file)) {
+                        continue;
+                    }
+                    AnalysisModels.TaskMeta meta;
+                    try {
+                        meta = readJson(file, AnalysisModels.TaskMeta.class);
+                    } catch (RuntimeException error) {
+                        continue;
+                    }
+                    if (isTerminal(meta.getStatus())
+                        && isOlderThan(meta.getUpdatedAt(), file, cutoff)) {
+                        expiredTasks.add(dir.getFileName().toString());
+                    } else {
+                        rememberSelectionIds(referenced, meta);
+                    }
+                }
+            } catch (IOException error) {
+                throw new IllegalStateException("Failed to list analyses for cleanup", error);
+            }
+        }
+        int removed = 0;
+        for (var taskId : expiredTasks) {
+            synchronized (lock("task:" + taskId)) {
+                var dir = taskDir(taskId);
+                try {
+                    var file = dir.resolve(TASK_FILE);
+                    if (!Files.isRegularFile(file)) {
+                        continue;
+                    }
+                    var meta = readJson(file, AnalysisModels.TaskMeta.class);
+                    if (isTerminal(meta.getStatus())
+                        && isOlderThan(meta.getUpdatedAt(), file, cutoff)) {
+                        deleteRecursively(dir);
+                        removed++;
+                    } else {
+                        rememberSelectionIds(referenced, meta);
+                    }
+                } catch (IOException error) {
+                    log.warn("Failed to remove expired analysis {}: {}", taskId,
+                        error.getClass().getSimpleName());
+                } catch (RuntimeException error) {
+                    log.warn("Failed to inspect analysis {} during cleanup: {}", taskId,
+                        error.getClass().getSimpleName());
+                }
+            }
+        }
+        var selectionsDir = root.resolve("selections");
+        if (Files.isDirectory(selectionsDir)) {
+            try (var stream = Files.list(selectionsDir)) {
+                for (var dir : stream.filter(Files::isDirectory).toList()) {
+                    var selectionId = dir.getFileName().toString();
+                    if (referenced.contains(selectionId)) {
+                        continue;
+                    }
+                    var file = dir.resolve(SELECTION_FILE);
+                    if (!Files.isRegularFile(file)) {
+                        if (isOlderThan(null, dir, cutoff) && deleteQuietly(dir)) {
+                            removed++;
+                        }
+                        continue;
+                    }
+                    if (!isOlderThan(null, file, cutoff)) {
+                        continue;
+                    }
+                    synchronized (lock("selection:" + selectionId)) {
+                        if (Files.isRegularFile(file)
+                            && isOlderThan(null, file, cutoff)
+                            && deleteQuietly(dir)) {
+                            removed++;
+                        }
+                    }
+                }
+            } catch (IOException error) {
+                throw new IllegalStateException("Failed to list selections for cleanup", error);
+            }
+        }
+        return removed;
+    }
+
+    private static boolean isTerminal(AnalysisModels.TaskStatus status) {
+        return status == AnalysisModels.TaskStatus.COMPLETED
+            || status == AnalysisModels.TaskStatus.CANCELLED
+            || status == AnalysisModels.TaskStatus.FAILED;
+    }
+
+    private static void rememberSelectionIds(Set<String> referenced,
+        AnalysisModels.TaskMeta meta) {
+        if (meta.getSelectionId() != null) {
+            referenced.add(meta.getSelectionId());
+        }
+        if (meta.getCompatibleSelectionId() != null) {
+            referenced.add(meta.getCompatibleSelectionId());
+        }
+    }
+
+    private static boolean isOlderThan(String timestamp, Path path, Instant cutoff) {
+        Instant at = parseInstant(timestamp);
+        if (at == null) {
+            try {
+                at = Files.getLastModifiedTime(path).toInstant();
+            } catch (IOException error) {
+                at = Instant.EPOCH;
+            }
+        }
+        return at.isBefore(cutoff);
+    }
+
+    private static Instant parseInstant(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return Instant.parse(value);
+        } catch (DateTimeParseException error) {
+            return null;
+        }
+    }
+
+    private boolean deleteQuietly(Path path) {
+        try {
+            deleteRecursively(path);
+            return true;
+        } catch (IOException error) {
+            log.warn("Failed to remove expired analysis data {}: {}", path.getFileName(),
+                error.getClass().getSimpleName());
+            return false;
         }
     }
 
@@ -495,18 +654,6 @@ public class AnalysisStore {
         }
     }
 
-    public void forEachRecord(String taskId, int pageCount,
-        Consumer<AnalysisModels.StoredRecord> consumer) {
-        for (int page = 0; page < pageCount; page++) {
-            for (var key : readRecordPage(taskId, page)) {
-                var record = record(taskId, key);
-                if (record != null) {
-                    consumer.accept(record);
-                }
-            }
-        }
-    }
-
     public static String recordKey(AnalysisModels.StoredRecord record) {
         var raw = value(record.getGroup()) + "\u0000" + value(record.getVersion())
             + "\u0000" + value(record.getKind()) + "\u0000" + value(record.getName());
@@ -555,7 +702,7 @@ public class AnalysisStore {
     }
 
     private Object lock(String key) {
-        return locks.computeIfAbsent(key, ignored -> new Object());
+        return locks[Math.floorMod(key.hashCode(), locks.length)];
     }
 
     // --------------------------------------------------------------- JSON I/O

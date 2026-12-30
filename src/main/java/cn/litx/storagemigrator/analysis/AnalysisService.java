@@ -91,14 +91,6 @@ public class AnalysisService {
         return toView(requireSelection(id));
     }
 
-    public List<String> selectionNames(String id) {
-        var meta = requireSelection(id);
-        if (!meta.isFinalized()) {
-            throw MigrationException.requestInvalid("selectionId", "must_be_finalized");
-        }
-        return store.allSelectionNames(id);
-    }
-
     public AnalysisDtos.AnalysisView createTask(
         AnalysisDtos.AnalysisCreateRequest request, String operator) {
         if (request == null) {
@@ -226,7 +218,7 @@ public class AnalysisService {
                 AnalysisDtos.ImpactPage.class);
         }
         var empty = new AnalysisDtos.ImpactPage();
-        empty.setPage(normalized);
+        empty.setPage(normalized + 1);
         empty.setPageCount(count);
         empty.setSize(size);
         return empty;

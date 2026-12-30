@@ -272,7 +272,7 @@
 
 ### 3.12 查询附件引用统计 `POST /attachments/-/reference-stats`
 
-1. 请求体必填（缺失返回 400 `migration.request.invalid`）；`attachmentNames` 为附件名列表；去空去重，最多取 `PageParams.ATTACHMENT_MAX_SIZE` 个，空列表或 `attachmentNames=null` 返回空映射。
+1. 请求体必填（缺失返回 400 `migration.request.invalid`）；`attachmentNames` 为附件名列表；去空去重，最多取 `ReferenceStatsService.MAX_ATTACHMENT_NAMES`（10000）个，空列表或 `attachmentNames=null` 返回空映射。
 2. 读取对应附件并按有效 URL（自有 + 历史别名）扫描全部公开 API 可读的非排除记录，返回 `附件名 -> { referencedRecordCount, byModel[] }`；不存在的附件不返回。
 3. 结果按 URL 映射签名缓存 30 秒。
 
@@ -558,7 +558,7 @@
 6. 生成清理预览：对每个已转存项分类其旧附件（仅在开启改写时应用引用保留）：
    - 开启改写且二次扫描命中该项 → `RETAIN_REFERENCED`（仍被引用，删除时保留）；
    - 旧附件记录已缺失 → `DELETE`（删除为空操作）；
-   - 与同策略同模板的其他附件共享存储对象 → `RETAIN_SHARED`；
+   - 与同策略同模板的其他附件共享存储对象，或共享索引加载失败无法确认是否共享 → `RETAIN_SHARED`（保留，不删除）；
    - 源策略不可用（策略/配置/handler 缺失）→ `POLICY_MISSING`；
    - 其余 → `DELETE`（将被删除）。
    同时附带扫描范围说明。`CleanupPreview` 字段：`estimatedDelete`、`estimatedRetainReferenced`、`estimatedRetainSharedObject`、`estimatedPolicyMissing`、`scanScopeNote`。

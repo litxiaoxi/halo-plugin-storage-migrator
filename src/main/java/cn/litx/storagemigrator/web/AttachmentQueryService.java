@@ -155,9 +155,10 @@ public class AttachmentQueryService {
                 }
             }
         }
-        if (names.size() > PageParams.ATTACHMENT_MAX_SIZE) {
+        if (names.size() > ReferenceStatsService.MAX_ATTACHMENT_NAMES) {
             return Mono.error(MigrationException.requestInvalid("attachmentNames",
-                "must_contain_at_most_" + PageParams.ATTACHMENT_MAX_SIZE + "_items"));
+                "must_contain_at_most_" + ReferenceStatsService.MAX_ATTACHMENT_NAMES
+                    + "_items"));
         }
         if (names.isEmpty()) {
             return Mono.just(Map.of());

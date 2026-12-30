@@ -115,4 +115,21 @@ class AnalysisServiceTest {
         assertEquals(1, clampedPreview.getRecords().size());
         assertEquals("post-1", clampedPreview.getRecords().get(0).getName());
     }
+
+    @Test
+    void emptyImpactPageReturnsOneBasedPageNumber() {
+        var store = new AnalysisStore(new ObjectMapper(), directory);
+        var service = new AnalysisService(store);
+        var meta = new AnalysisModels.TaskMeta();
+        meta.setId("analysis-impact-empty");
+        meta.setType(AnalysisModels.TaskType.PREVIEW);
+        meta.setStatus(AnalysisModels.TaskStatus.COMPLETED);
+        meta.setImpactPageCount(0);
+        store.createTask(meta);
+
+        var page = service.impactPage(meta.getId(), 1, 50);
+
+        assertEquals(1, page.getPage());
+        assertEquals(0, page.getPageCount());
+    }
 }

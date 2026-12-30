@@ -26,6 +26,17 @@ const api = vi.hoisted(() => ({
   attachmentReferenceStats: vi.fn(),
   precheck: vi.fn(),
   preview: vi.fn(),
+  createSelection: vi.fn(),
+  appendSelectionNames: vi.fn(),
+  finalizeSelection: vi.fn(),
+  createAnalysis: vi.fn(),
+  getAnalysis: vi.fn(),
+  cancelAnalysis: vi.fn(),
+  getPrecheckPage: vi.fn(),
+  getPreviewRecordPage: vi.fn(),
+  getImpactPage: vi.fn(),
+  getPreviewErrorPage: vi.fn(),
+  getPreviewSummary: vi.fn(),
   createJob: vi.fn(),
 }));
 
@@ -128,15 +139,16 @@ function deferred<T>() {
 }
 
 describe("JobNewWizardView", () => {
+  let selections: Map<string, string[]>;
+  let analyses: Map<string, { task: Record<string, unknown>; result: any }>;
+  let sequence: number;
+
   beforeEach(() => {
-    api.listPolicies.mockReset();
-    api.listAttachmentGroups.mockReset();
-    api.listAttachments.mockReset();
-    api.attachmentReferenceStats.mockReset();
-    api.precheck.mockReset();
-    api.preview.mockReset();
-    api.createJob.mockReset();
+    Object.values(api).forEach((mock) => mock.mockReset());
     resetToastMock();
+    selections = new Map();
+    analyses = new Map();
+    sequence = 0;
 
     api.listPolicies.mockResolvedValue({ items: POLICIES });
     api.listAttachmentGroups.mockResolvedValue({
@@ -149,6 +161,136 @@ describe("JobNewWizardView", () => {
     api.attachmentReferenceStats.mockResolvedValue({});
     api.precheck.mockImplementation(async (body: PrecheckRequest) => defaultPrecheck(body));
     api.preview.mockResolvedValue(previewResponse());
+    api.cancelAnalysis.mockResolvedValue({});
+    api.createSelection.mockImplementation(async () => {
+      const id = `selection-${++sequence}`;
+      selections.set(id, []);
+      return {
+        id,
+        sourcePolicyName: "local-policy",
+        targetPolicyName: "cdn-policy",
+        total: 0,
+        partCount: 0,
+        finalized: false,
+      };
+    });
+    api.appendSelectionNames.mockImplementation(async (id: string, names: string[]) => {
+      const next = [...(selections.get(id) ?? []), ...names];
+      selections.set(id, next);
+      return {
+        id,
+        sourcePolicyName: "local-policy",
+        targetPolicyName: "cdn-policy",
+        total: next.length,
+        partCount: 1,
+        finalized: false,
+      };
+    });
+    api.finalizeSelection.mockImplementation(async (id: string) => ({
+      id,
+      sourcePolicyName: "local-policy",
+      targetPolicyName: "cdn-policy",
+      total: selections.get(id)?.length ?? 0,
+      partCount: 1,
+      finalized: true,
+    }));
+    api.createAnalysis.mockImplementation(
+      async (body: { type: "PRECHECK" | "PREVIEW"; selectionId: string }) => {
+        const names = selections.get(body.selectionId) ?? [];
+        const id = `${body.type.toLowerCase()}-${++sequence}`;
+        const result =
+          body.type === "PRECHECK"
+            ? await api.precheck({
+                sourcePolicyName: "local-policy",
+                targetPolicyName: "cdn-policy",
+                attachmentNames: names,
+              })
+            : await api.preview({
+                sourcePolicyName: "local-policy",
+                targetPolicyName: "cdn-policy",
+                attachmentNames: names,
+                options: { rewriteReferences: true },
+              });
+        const precheck = body.type === "PRECHECK";
+        const records = precheck ? [] : result.records ?? [];
+        const impacts = precheck ? [] : result.attachments ?? [];
+        const errors = precheck ? [] : result.scanErrors ?? [];
+        const task = {
+          id,
+          type: body.type,
+          status: "COMPLETED",
+          sourcePolicyName: "local-policy",
+          targetPolicyName: "cdn-policy",
+          selectionId: body.selectionId,
+          total: names.length,
+          processed: names.length,
+          attempts: 0,
+          updatedAt: "2026-12-25T10:30:00Z",
+          precheck: { pageCount: precheck ? 1 : 0, total: precheck ? names.length : 0 },
+          records: { pageCount: records.length > 0 ? 1 : 0, total: records.length },
+          impacts: { pageCount: impacts.length > 0 ? 1 : 0, total: names.length },
+          errors: { pageCount: errors.length > 0 ? 1 : 0, total: errors.length },
+        };
+        analyses.set(id, { task, result });
+        return task;
+      }
+    );
+    api.getAnalysis.mockImplementation(async (id: string) => analyses.get(id)?.task);
+    api.getPrecheckPage.mockImplementation(async (id: string) => {
+      const entry = analyses.get(id)!;
+      const result = entry.result;
+      return {
+        page: 1,
+        size: 20,
+        pageCount: 1,
+        total: entry.task.total,
+        complete: true,
+        targetPolicy: result.targetPolicy,
+        items: result.items ?? [],
+        warnings: result.sourceWarnings ?? [],
+        summaryCompatible: String(result.summary?.compatible ?? 0),
+        summaryIncompatible: String(result.summary?.incompatible ?? 0),
+      };
+    });
+    api.getPreviewSummary.mockImplementation(async (id: string) => {
+      const result = analyses.get(id)!.result;
+      return {
+        summary: result.summary,
+        sameLineage: result.sameLineageLiveAttachments ?? [],
+        errorCount: (result.scanErrors ?? []).length,
+      };
+    });
+    api.getPreviewRecordPage.mockImplementation(async (id: string) => {
+      const result = analyses.get(id)!.result;
+      return {
+        page: 1,
+        size: 50,
+        pageCount: 1,
+        total: result.records?.length ?? 0,
+        complete: true,
+        records: result.records ?? [],
+      };
+    });
+    api.getImpactPage.mockImplementation(async (id: string) => {
+      const result = analyses.get(id)!.result;
+      return {
+        page: 1,
+        size: 50,
+        pageCount: 1,
+        total: result.attachments?.length ?? 0,
+        items: result.attachments ?? [],
+      };
+    });
+    api.getPreviewErrorPage.mockImplementation(async (id: string) => {
+      const result = analyses.get(id)!.result;
+      return {
+        page: 1,
+        size: 50,
+        pageCount: (result.scanErrors?.length ?? 0) > 0 ? 1 : 0,
+        total: result.scanErrors?.length ?? 0,
+        items: result.scanErrors ?? [],
+      };
+    });
   });
 
   it("shows reference stats as unavailable instead of zero when the stats request fails", async () => {
@@ -195,6 +337,56 @@ describe("JobNewWizardView", () => {
     expect(wrapper.text()).toContain("引用 1 条记录");
     expect(wrapper.text()).toContain("引用统计不可用");
     expect(wrapper.text()).not.toContain("引用 0 条记录");
+  });
+
+  it("requests reference stats for all selected attachments in one request without bypassing cache", async () => {
+    const items = Array.from({ length: 205 }, (_, index) =>
+      attachment(`att-${index + 1}`, { referenceStats: undefined })
+    );
+    api.listAttachments.mockImplementation(
+      async (params: { page: number; size: number }) => {
+        if (params.size === 200) {
+          const start = (params.page - 1) * 200;
+          return {
+            page: params.page,
+            size: 200,
+            total: items.length,
+            items: items.slice(start, start + 200),
+            first: params.page === 1,
+            last: params.page === 2,
+            hasNext: params.page === 1,
+            hasPrevious: params.page === 2,
+            totalPages: 2,
+          };
+        }
+        return attachmentsResult(items.slice(0, 10), items.length);
+      }
+    );
+    api.attachmentReferenceStats.mockResolvedValue(
+      Object.fromEntries(
+        items.map((item) => [
+          item.name,
+          { referencedRecordCount: 1, byModel: [] },
+        ])
+      )
+    );
+    const { wrapper } = await mountWizard();
+
+    await wrapper.find("[data-testid='source-policy-select']").setValue("local-policy");
+    await flushPromises();
+    await wrapper.find("[data-testid='select-all-policy']").trigger("click");
+    await flushPromises();
+    await wrapper.find("[data-testid='reference-stats']").trigger("click");
+    await flushPromises();
+
+    expect(api.attachmentReferenceStats).toHaveBeenCalledTimes(1);
+    const body = api.attachmentReferenceStats.mock.calls[0]![0] as {
+      attachmentNames: string[];
+      refresh?: boolean;
+    };
+    expect(body.attachmentNames).toHaveLength(205);
+    expect(body).not.toHaveProperty("refresh");
+    expect(wrapper.text()).toContain("205");
   });
 
   it("loads policies, lists attachments and supports selection, filtering and pagination", async () => {

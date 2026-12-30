@@ -66,20 +66,15 @@ public class PreviewService {
     /**
      * Background-worker entry point: evaluates the complete selection in a
      * single site scan instead of the public endpoint's single-batch limit.
-     * Resolves the selection once and returns the same response shape as
-     * {@link #preview(PreviewRequest)}.
+     * Attachment names are streamed from storage so the complete selection is
+     * never materialized as a name list, and the scan timeout covers only the
+     * record scan itself, not attachment resolution.
      */
-    public Mono<PreviewResponse> previewSelection(PreviewRequest request) {
-        if (request == null) {
-            return Mono.error(MigrationException.requestInvalid("body", "required"));
-        }
-        if (request.getAttachmentNames() == null || request.getAttachmentNames().isEmpty()) {
-            return Mono.error(MigrationException.requestInvalid("attachmentNames",
-                "must_not_be_empty"));
-        }
-        boolean rewriteReferences = resolveRewriteReferences(request);
-        return previewResolved(request.getSourcePolicyName(),
-            request.getTargetPolicyName(), request.getAttachmentNames(), rewriteReferences);
+    public Mono<PreviewResponse> previewSelection(String sourcePolicyName,
+        String targetPolicyName, Flux<String> attachmentNames, boolean rewriteReferences) {
+        return selectionService.resolveStreaming(sourcePolicyName, targetPolicyName,
+                attachmentNames)
+            .flatMap(selection -> scan(selection, rewriteReferences));
     }
 
     private static boolean resolveRewriteReferences(PreviewRequest request) {
@@ -91,32 +86,23 @@ public class PreviewService {
     private Mono<PreviewResponse> previewResolved(String sourcePolicyName,
         String targetPolicyName, List<String> attachmentNames, boolean rewriteReferences) {
         return selectionService.resolve(sourcePolicyName, targetPolicyName, attachmentNames)
-            .flatMap(selection -> {
-                var computedAt = Times.now();
-                var patterns = selection.patternBuilder()
-                    .build(selection.effectiveUrlsByAttachment());
-                var matcher = UrlMatcher.of(patterns);
-                if (matcher.isEmpty()) {
-                    return Mono.just(emptyResponse(selection, rewriteReferences, computedAt));
-                }
-                return recordScanner.scan(matcher)
-                    .collectList()
-                    .map(outcomes -> buildResponse(
-                        selection, outcomes, rewriteReferences, computedAt));
-            })
-            .timeout(SCAN_TIMEOUT);
+            .flatMap(selection -> scan(selection, rewriteReferences));
     }
 
-    /**
-     * Validates the complete selection (policy ownership and mapping conflicts)
-     * and returns same-lineage live attachments relative to the whole selection.
-     * Batched previews call this once before scanning batches so cross-batch
-     * conflicts and same-lineage classification match a one-shot preview.
-     */
-    public Mono<List<SameLineageLiveAttachmentView>> validatePreviewSelection(
-        String sourcePolicyName, String targetPolicyName, List<String> attachmentNames) {
-        return selectionService.resolve(sourcePolicyName, targetPolicyName, attachmentNames)
-            .map(PreviewService::sameLineageViews);
+    private Mono<PreviewResponse> scan(MigrationSelectionService.Selection selection,
+        boolean rewriteReferences) {
+        var computedAt = Times.now();
+        var patterns = selection.patternBuilder()
+            .build(selection.effectiveUrlsByAttachment());
+        var matcher = UrlMatcher.of(patterns);
+        if (matcher.isEmpty()) {
+            return Mono.just(emptyResponse(selection, rewriteReferences, computedAt));
+        }
+        return recordScanner.scan(matcher)
+            .collectList()
+            .timeout(SCAN_TIMEOUT)
+            .map(outcomes -> buildResponse(
+                selection, outcomes, rewriteReferences, computedAt));
     }
 
     private static List<SameLineageLiveAttachmentView> sameLineageViews(

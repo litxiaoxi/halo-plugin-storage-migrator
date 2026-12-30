@@ -17,7 +17,6 @@ import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.ListResult;
 import run.halo.app.extension.PageRequestImpl;
 import run.halo.app.extension.ReactiveExtensionClient;
-import run.halo.app.extension.Unstructured;
 import run.halo.app.extension.Scheme;
 import run.halo.app.extension.SchemeManager;
 
@@ -60,9 +59,11 @@ public class RecordScanner {
     }
 
     /**
-     * Like {@link #scan(UrlMatcher)}, but reads each model page-by-page instead
-     * of one record at a time. Intended for user-triggered statistics, where a
-     * bounded number of bulk reads is preferable to many point reads.
+     * Like {@link #scan(UrlMatcher)}, but pages the model name listing instead
+     * of reading every name at once. Records are then fetched through the raw
+     * {@code Unstructured} API so fields not declared on a typed extension
+     * class (or dropped by custom serializers) are never lost. Intended for
+     * user-triggered statistics, where bounded name-page memory matters.
      */
     public Flux<ScanOutcome> scanPaged(UrlMatcher matcher, int pageSize) {
         if (matcher == null || matcher.isEmpty()) {
@@ -82,7 +83,17 @@ public class RecordScanner {
 
     private Flux<ScanOutcome> scanSchemePaged(Scheme scheme, UrlMatcher matcher, int size) {
         var gvk = scheme.groupVersionKind();
-        return scanSchemePage(scheme, gvk, matcher, size, 0)
+        return pagedNames(scheme, size)
+            .flatMapSequential(name -> {
+                if (Texts.isBlank(name)) {
+                    return Mono.empty();
+                }
+                var ref = new RecordRef(gvk.group(), gvk.version(), gvk.kind(), name);
+                if (ExcludedModels.isExcludedGvk(gvk, name)) {
+                    return Mono.empty();
+                }
+                return fetchAndScan(gvk, ref, matcher);
+            }, SCAN_CONCURRENCY)
             .onErrorResume(error -> {
                 log.warn("Failed to page-scan model {}/{}/{}: {}", gvk.group(),
                     gvk.kind(), gvk.version(), error.toString());
@@ -93,48 +104,23 @@ public class RecordScanner {
             });
     }
 
+    private Flux<String> pagedNames(Scheme scheme, int size) {
+        return pagedNames(scheme, size, 0);
+    }
+
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private Flux<ScanOutcome> scanSchemePage(Scheme scheme, GroupVersionKind gvk,
-        UrlMatcher matcher, int size, int page) {
-        // Call through the raw type so typed models are not cast to Unstructured
-        // by the generic return type; scanListed handles both shapes.
-        ReactiveExtensionClient rawClient = client;
+    private Flux<String> pagedNames(Scheme scheme, int size, int page) {
         Class rawType = scheme.type();
-        return ((Mono<?>) rawClient.listBy(rawType, ListOptions.builder().build(),
+        return ((Mono<?>) client.listNamesBy(rawType, ListOptions.builder().build(),
                 PageRequestImpl.of(page + 1, size, BY_NAME)))
             .flatMapMany(value -> {
-                var result = (ListResult) value;
-                var current = Flux.fromIterable(result.getItems())
-                    .map(item -> scanListed(gvk, item, matcher));
+                var result = (ListResult<String>) value;
+                var current = Flux.fromIterable(result.getItems());
                 if (result.hasNext()) {
-                    return current.concatWith(
-                        scanSchemePage(scheme, gvk, matcher, size, page + 1));
+                    return current.concatWith(pagedNames(scheme, size, page + 1));
                 }
                 return current;
             });
-    }
-
-    private ScanOutcome scanListed(GroupVersionKind gvk, Object item, UrlMatcher matcher) {
-        var name = item instanceof run.halo.app.extension.Extension extension
-            && extension.getMetadata() != null
-            ? extension.getMetadata().getName() : null;
-        if (Texts.isBlank(name)) {
-            return ScanOutcome.noHit(new RecordRef(gvk.group(), gvk.version(), gvk.kind(),
-                WHOLE_MODEL_ERROR_RECORD_NAME));
-        }
-        var ref = new RecordRef(gvk.group(), gvk.version(), gvk.kind(), name);
-        if (ExcludedModels.isExcludedGvk(gvk, ref.getName())) {
-            return ScanOutcome.noHit(ref);
-        }
-        Unstructured record;
-        if (item instanceof Unstructured unstructured) {
-            record = unstructured;
-        } else {
-            // Typed extension models still expose their full document here.
-            Map<?, ?> data = Unstructured.OBJECT_MAPPER.convertValue(item, Map.class);
-            record = new Unstructured((Map) data);
-        }
-        return scanRecord(record, ref, matcher);
     }
 
     private Flux<ScanOutcome> scanScheme(Scheme scheme, UrlMatcher matcher) {

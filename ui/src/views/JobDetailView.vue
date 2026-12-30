@@ -827,6 +827,8 @@ function openConfirm() {
 let healthProgressTimer: ReturnType<typeof setInterval> | null = null;
 let healthProgressInflight = false;
 let healthProgressToken = 0;
+/** Identifies the current health-check/confirm run; stale runs are ignored. */
+let confirmRunSeq = 0;
 
 function stopHealthCheckProgressPolling() {
   healthProgressToken += 1;
@@ -835,6 +837,21 @@ function stopHealthCheckProgressPolling() {
     healthProgressTimer = null;
   }
   healthProgressInflight = false;
+}
+
+function stopConfirmRun() {
+  confirmRunSeq += 1;
+  stopHealthCheckProgressPolling();
+  confirmChecking.value = false;
+}
+
+function handleConfirmVisibleChange(value: boolean) {
+  // The confirm request cannot be cancelled once submitted.
+  if (!value && confirmConfirming.value) return;
+  confirmVisible.value = value;
+  if (!value) {
+    stopConfirmRun();
+  }
 }
 
 async function pollHealthCheckProgress(name: string, token: number) {
@@ -849,7 +866,9 @@ async function pollHealthCheckProgress(name: string, token: number) {
   } catch {
     // Progress polling is best-effort; the health check request reports errors.
   } finally {
-    healthProgressInflight = false;
+    if (token === healthProgressToken) {
+      healthProgressInflight = false;
+    }
   }
 }
 
@@ -867,20 +886,27 @@ function startHealthCheckProgressPolling() {
 
 async function runHealthCheck() {
   if (!job.value) return;
+  const seq = ++confirmRunSeq;
   confirmChecking.value = true;
   confirmError.value = null;
+  confirmResult.value = null;
   confirmProgress.value = null;
   startHealthCheckProgressPolling();
   try {
-    confirmResult.value = await storageMigratorApi.healthCheck(jobName.value);
+    const result = await storageMigratorApi.healthCheck(jobName.value);
+    if (seq !== confirmRunSeq || disposed) return;
+    confirmResult.value = result;
   } catch (raw) {
+    if (seq !== confirmRunSeq || disposed) return;
     const normalized = normalizeApiError(raw, "健康校验失败");
     confirmError.value = normalized.message;
     notifyApiError(normalized);
     void silentRefresh();
   } finally {
-    stopHealthCheckProgressPolling();
-    confirmChecking.value = false;
+    if (seq === confirmRunSeq) {
+      stopHealthCheckProgressPolling();
+      confirmChecking.value = false;
+    }
   }
 }
 
@@ -889,12 +915,14 @@ async function submitConfirm(payload: {
   acknowledgeOldLinksWillBreak: boolean;
   acknowledgeUnverifiableHealth: boolean;
 }) {
+  const seq = ++confirmRunSeq;
   confirmConfirming.value = true;
   confirmError.value = null;
   confirmProgress.value = null;
   startHealthCheckProgressPolling();
   try {
     const detail = await storageMigratorApi.confirmJob(jobName.value, payload);
+    if (seq !== confirmRunSeq || disposed) return;
     confirmVisible.value = false;
     await applyJob(detail);
     notifySuccess(
@@ -904,6 +932,7 @@ async function submitConfirm(payload: {
     );
     void fetchActive();
   } catch (raw) {
+    if (seq !== confirmRunSeq || disposed) return;
     const normalized = normalizeApiError(raw, "确认无误失败");
     confirmError.value = normalized.message;
     notifyApiError(normalized);
@@ -915,8 +944,10 @@ async function submitConfirm(payload: {
       confirmResult.value = job.value.lastHealthCheck;
     }
   } finally {
-    stopHealthCheckProgressPolling();
-    confirmConfirming.value = false;
+    if (seq === confirmRunSeq) {
+      stopHealthCheckProgressPolling();
+      confirmConfirming.value = false;
+    }
   }
 }
 
@@ -1151,7 +1182,8 @@ watch(jobName, () => {
   cancelVisible.value = false;
   rewriteDecisionError.value = null;
   confirmVisible.value = false;
-  stopHealthCheckProgressPolling();
+  stopConfirmRun();
+  confirmConfirming.value = false;
   confirmProgress.value = null;
   rollbackVisible.value = false;
   rescanVisible.value = false;
@@ -1164,6 +1196,7 @@ watch(jobName, () => {
 onBeforeUnmount(() => {
   disposed = true;
   stopPolling();
+  confirmRunSeq += 1;
   stopHealthCheckProgressPolling();
 });
 </script>
@@ -1973,7 +2006,7 @@ onBeforeUnmount(() => {
       :checking="confirmChecking"
       :confirming="confirmConfirming"
       :error="confirmError"
-      @update:visible="(value) => (confirmVisible = value)"
+      @update:visible="handleConfirmVisibleChange"
       @recheck="runHealthCheck"
       @confirm="submitConfirm"
     />
