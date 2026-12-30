@@ -32,6 +32,7 @@ import cn.litx.storagemigrator.scan.ScannedRecord;
 import cn.litx.storagemigrator.support.AttachmentAccessor;
 import cn.litx.storagemigrator.support.ExternalUrlSupport;
 import cn.litx.storagemigrator.web.MigrationException;
+import cn.litx.storagemigrator.web.dto.HealthCheckProgressView;
 import cn.litx.storagemigrator.web.dto.RollbackWarningsResult;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -57,6 +58,7 @@ class HealthCheckServiceTest {
     private SafeAttachmentHttpClient httpClient;
     private ReferenceScanService referenceScanService;
     private RollbackWarningService warningService;
+    private HealthCheckProgressService progressService;
     private HealthCheckService service;
 
     private final AtomicReference<MigrationJob> jobRef = new AtomicReference<>();
@@ -73,8 +75,10 @@ class HealthCheckServiceTest {
         httpClient = mock(SafeAttachmentHttpClient.class);
         referenceScanService = mock(ReferenceScanService.class);
         warningService = mock(RollbackWarningService.class);
+        progressService = new HealthCheckProgressService();
         service = new HealthCheckService(client, extensionOps, attachmentAccessor,
-            cleanupService, externalUrlSupport, httpClient, referenceScanService, warningService);
+            cleanupService, externalUrlSupport, httpClient, referenceScanService, warningService,
+            progressService);
 
         when(client.fetch(eq(MigrationJob.class), anyString())).thenReturn(Mono.empty());
         when(client.fetch(eq(MigrationJob.class), eq("job-1")))
@@ -108,7 +112,7 @@ class HealthCheckServiceTest {
         when(httpClient.checkLink(anyString())).thenReturn(Mono.just(reachable("image/png", 100L)));
         when(referenceScanService.scanByName(any()))
             .thenReturn(Mono.just(ReferenceScanService.ScanResult.empty()));
-        when(warningService.evaluate(any()))
+        when(warningService.evaluate(any(), any()))
             .thenAnswer(invocation -> Mono.just(emptyEvaluation()));
         when(cleanupService.sharedStorageObject(anyString(), any(), any())).thenReturn(Mono.just(false));
         when(cleanupService.targetPolicyAvailable(anyString())).thenReturn(Mono.just(true));
@@ -208,13 +212,30 @@ class HealthCheckServiceTest {
         var item = item();
         var check = new SourceCheck(java.time.Instant.parse("2026-12-27T00:00:00Z"),
             SourceCheckStatus.OK, List.of());
-        when(warningService.evaluate(any())).thenReturn(Mono.just(
+        when(warningService.evaluate(any(), any())).thenReturn(Mono.just(
             new RollbackWarningService.RollbackEvaluation(
                 new RollbackWarningsResult("2026-12-27T00:00:00Z", new ArrayList<>(),
                     new ArrayList<>()),
                 Map.of("item-1", check))));
 
+        var scanProgress = new AtomicReference<HealthCheckProgressView>();
+        when(referenceScanService.scanByName(any())).thenAnswer(invocation -> {
+            scanProgress.set(progressService.snapshot("job-1"));
+            return Mono.just(ReferenceScanService.ScanResult.empty());
+        });
+
         var result = service.healthCheck("job-1").block();
+
+        assertThat(scanProgress.get()).isNotNull();
+        assertThat(scanProgress.get().isRunning()).isTrue();
+        assertThat(scanProgress.get().getStage()).isEqualTo("SCANNING_REFERENCES");
+        assertThat(scanProgress.get().getStageLabel()).contains("残留");
+        var completedProgress = progressService.snapshot("job-1");
+        assertThat(completedProgress.isAvailable()).isTrue();
+        assertThat(completedProgress.isRunning()).isFalse();
+        assertThat(completedProgress.getStage()).isEqualTo("COMPLETED");
+        assertThat(completedProgress.getProcessed()).isEqualTo(1);
+        assertThat(completedProgress.getTotal()).isEqualTo(1);
 
         assertThat(result).isNotNull();
         assertThat(result.isPassed()).isTrue();
@@ -343,7 +364,7 @@ class HealthCheckServiceTest {
             SourceCheckStatus.CHANGED, List.of("permalink"));
         var warning = new RollbackWarning("item-1", "old-1", SourceCheckStatus.CHANGED,
             List.of("permalink"));
-        when(warningService.evaluate(any())).thenReturn(Mono.just(
+        when(warningService.evaluate(any(), any())).thenReturn(Mono.just(
             new RollbackWarningService.RollbackEvaluation(
                 new RollbackWarningsResult("2026-12-27T00:00:00Z", List.of(warning),
                     new ArrayList<>()),

@@ -72,11 +72,11 @@ public class JobQueryService {
                     .thenComparing(JobQueryService::jobName,
                         Comparator.nullsLast(Comparator.naturalOrder())));
                 var page = pageParams.slice(sorted);
-                var summaries = page.getItems().stream()
-                    .map(JobQueryService::summaryFromStatus)
-                    .toList();
-                return Mono.just(new ListResult<>(page.getPage(), page.getSize(),
-                    page.getTotal(), summaries));
+                return Flux.fromIterable(page.getItems())
+                    .concatMap(this::summaryOf)
+                    .collectList()
+                    .map(summaries -> new ListResult<>(page.getPage(), page.getSize(),
+                        page.getTotal(), summaries));
             });
     }
 
@@ -124,8 +124,13 @@ public class JobQueryService {
     }
 
     private Mono<JobDetail> lightweightDetail(MigrationJob job) {
-        // Polling reads only persisted status; legacy counters are refreshed by
-        // background maintenance rather than by reading every item on each poll.
+        var status = job.getStatus();
+        // Legacy statuses lack persisted derived counters, and ABORTED jobs need
+        // the item list to detect annotated target residues; both fall back to
+        // an item-derived detail that still honors includeLists=false.
+        if (!hasPersistedDerived(status) || JobStatusCalculator.phaseOf(job) == JobPhase.ABORTED) {
+            return detailFromItems(job, false);
+        }
         return lockService.findLock()
             .map(lock -> buildLightweightDetail(job, lock.orElse(null)));
     }
@@ -168,19 +173,37 @@ public class JobQueryService {
         PageParams pageParams) {
         var filter = parseUploadState(state);
         var stateName = filter == null ? null : filter.name();
-        if (!pageParams.isPaged()) {
-            return requireJob(jobName).flatMap(job -> extensionOps.listItems(jobName)
-                .map(items -> {
-                    var page = pageParams.slice(sortItems(job, items));
-                    return new ListResult<>(page.getPage(), page.getSize(), page.getTotal(),
-                        page.getItems().stream().map(JobQueryService::toItemDetail).toList());
-                }));
-        }
-        return requireJob(jobName).flatMap(job -> extensionOps.pageItems(jobName, stateName,
-                pageParams.page() - 1, pageParams.size()))
-            .map(page -> new ListResult<>(pageParams.page(), pageParams.size(),
-                page.getTotal(), page.getItems().stream()
-                    .map(JobQueryService::toItemDetail).toList()));
+        return requireJob(jobName).flatMap(job -> {
+            if (!pageParams.isPaged()) {
+                return extensionOps.listItems(jobName)
+                    .map(items -> itemPage(job, items, filter, pageParams, true));
+            }
+            return extensionOps.firstItemName(jobName)
+                .flatMap(first -> {
+                    if (first.isPresent() && !isCanonicalItemName(jobName, first.get())) {
+                        // Legacy items use random names, so the database name order
+                        // does not match the job's selection order.
+                        return extensionOps.listItems(jobName)
+                            .map(items -> itemPage(job, items, filter, pageParams, true));
+                    }
+                    return extensionOps.pageItems(jobName, stateName,
+                            pageParams.page() - 1, pageParams.size())
+                        .map(page -> new ListResult<>(pageParams.page(), pageParams.size(),
+                            page.getTotal(), page.getItems().stream()
+                                .map(JobQueryService::toItemDetail).toList()));
+                });
+        });
+    }
+
+    private ListResult<ItemDetail> itemPage(MigrationJob job, List<MigrationItem> items,
+        UploadState filter, PageParams pageParams, boolean sortBySelection) {
+        var source = sortBySelection ? sortItems(job, items) : items;
+        var filtered = filter == null ? source : source.stream()
+            .filter(item -> uploadStateOf(item) == filter)
+            .toList();
+        var page = pageParams.slice(filtered);
+        return new ListResult<>(page.getPage(), page.getSize(), page.getTotal(),
+            page.getItems().stream().map(JobQueryService::toItemDetail).toList());
     }
 
     /** Paginated rewrite items of a job, ordered by extension name. */
@@ -191,7 +214,10 @@ public class JobQueryService {
         if (!pageParams.isPaged()) {
             return requireJob(jobName).flatMap(job -> extensionOps.listRewriteItems(jobName)
                 .map(items -> {
-                    var page = pageParams.slice(items);
+                    var filtered = filter == null ? items : items.stream()
+                        .filter(item -> rewriteStateOf(item) == filter)
+                        .toList();
+                    var page = pageParams.slice(filtered);
                     return new ListResult<>(page.getPage(), page.getSize(), page.getTotal(),
                         page.getItems().stream()
                             .map(JobQueryService::toRewriteItemDetail).toList());
@@ -221,12 +247,28 @@ public class JobQueryService {
                 return Mono.just(new ActiveJobResponse(true, info, null));
             }
             return client.fetch(MigrationJob.class, activeJobName)
-                .map(job -> new ActiveJobResponse(true, info, summaryFromStatus(job)))
+                .flatMap(job -> summaryOf(job)
+                    .map(summary -> new ActiveJobResponse(true, info, summary)))
                 .defaultIfEmpty(new ActiveJobResponse(true, info, null));
         });
     }
 
     // ------------------------------------------------------------------ summary/detail
+
+    /**
+     * Summary of one job. Jobs with persisted derived counters are served from
+     * status only; legacy statuses and ABORTED jobs (annotated target residue)
+     * fall back to the item lists.
+     */
+    private Mono<JobSummary> summaryOf(MigrationJob job) {
+        if (hasPersistedDerived(job.getStatus())
+            && JobStatusCalculator.phaseOf(job) != JobPhase.ABORTED) {
+            return Mono.just(summaryFromStatus(job));
+        }
+        return extensionOps.listItems(jobName(job))
+            .flatMap(items -> abortedAnnotatedResidue(job, items)
+                .map(residue -> toSummary(job, items, residue)));
+    }
 
     /** Summary from persisted counters only; never reads job items. */
     private static JobSummary summaryFromStatus(MigrationJob job) {
@@ -348,7 +390,7 @@ public class JobQueryService {
     private JobDetail buildLightweightDetail(MigrationJob job, MigrationLock lock) {
         var detail = new JobDetail();
         fillStatusSummary(detail, job);
-        var status = job.getStatus();
+        var status = job.getStatus() == null ? new MigrationJob.Status() : job.getStatus();
         var phase = status.getPhase();
         var oldSummary = status.getOldAttachmentCleanupSummary();
         var targetSummary = status.getTargetCleanupSummary();
@@ -466,6 +508,31 @@ public class JobQueryService {
             .thenComparing(item -> item.getMetadata() == null
                 ? "" : item.getMetadata().getName()));
         return sorted;
+    }
+
+    /**
+     * Names of items created since pagination was introduced encode selection
+     * order ({@code <jobName>-i000001}); legacy items were named {@code item-*}
+     * and sort differently under the database name order.
+     */
+    private static boolean isCanonicalItemName(String jobName, String itemName) {
+        if (Texts.isBlank(jobName) || Texts.isBlank(itemName)) {
+            return false;
+        }
+        var prefix = jobName + "-i";
+        if (!itemName.startsWith(prefix)) {
+            return false;
+        }
+        var suffix = itemName.substring(prefix.length());
+        if (suffix.length() < 6) {
+            return false;
+        }
+        for (int i = 0; i < suffix.length(); i++) {
+            if (!Character.isDigit(suffix.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static UploadState uploadStateOf(MigrationItem item) {

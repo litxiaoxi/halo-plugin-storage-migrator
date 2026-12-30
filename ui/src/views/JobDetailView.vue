@@ -26,6 +26,7 @@ import type {
   ActiveJobResponse,
   ConflictAction,
   ForceFinalizeTarget,
+  HealthCheckProgress,
   HealthCheckResult,
   ItemDetail,
   JobDetail,
@@ -107,6 +108,7 @@ const confirmVisible = ref(false);
 const confirmChecking = ref(false);
 const confirmConfirming = ref(false);
 const confirmResult = ref<HealthCheckResult | null>(null);
+const confirmProgress = ref<HealthCheckProgress | null>(null);
 const confirmError = ref<string | null>(null);
 
 const rollbackVisible = ref(false);
@@ -816,15 +818,59 @@ function openConfirm() {
     return;
   }
   confirmResult.value = null;
+  confirmProgress.value = null;
   confirmError.value = null;
   confirmVisible.value = true;
   void runHealthCheck();
+}
+
+let healthProgressTimer: ReturnType<typeof setInterval> | null = null;
+let healthProgressInflight = false;
+let healthProgressToken = 0;
+
+function stopHealthCheckProgressPolling() {
+  healthProgressToken += 1;
+  if (healthProgressTimer) {
+    clearInterval(healthProgressTimer);
+    healthProgressTimer = null;
+  }
+  healthProgressInflight = false;
+}
+
+async function pollHealthCheckProgress(name: string, token: number) {
+  if (healthProgressInflight || disposed || token !== healthProgressToken) return;
+  healthProgressInflight = true;
+  try {
+    const snapshot = await storageMigratorApi.healthCheckProgress(name);
+    if (disposed || token !== healthProgressToken || name !== jobName.value) return;
+    if (snapshot?.available) {
+      confirmProgress.value = snapshot;
+    }
+  } catch {
+    // Progress polling is best-effort; the health check request reports errors.
+  } finally {
+    healthProgressInflight = false;
+  }
+}
+
+function startHealthCheckProgressPolling() {
+  stopHealthCheckProgressPolling();
+  const name = jobName.value;
+  if (!name) return;
+  const token = healthProgressToken;
+  const poll = () => {
+    void pollHealthCheckProgress(name, token);
+  };
+  poll();
+  healthProgressTimer = setInterval(poll, 500);
 }
 
 async function runHealthCheck() {
   if (!job.value) return;
   confirmChecking.value = true;
   confirmError.value = null;
+  confirmProgress.value = null;
+  startHealthCheckProgressPolling();
   try {
     confirmResult.value = await storageMigratorApi.healthCheck(jobName.value);
   } catch (raw) {
@@ -833,6 +879,7 @@ async function runHealthCheck() {
     notifyApiError(normalized);
     void silentRefresh();
   } finally {
+    stopHealthCheckProgressPolling();
     confirmChecking.value = false;
   }
 }
@@ -844,6 +891,8 @@ async function submitConfirm(payload: {
 }) {
   confirmConfirming.value = true;
   confirmError.value = null;
+  confirmProgress.value = null;
+  startHealthCheckProgressPolling();
   try {
     const detail = await storageMigratorApi.confirmJob(jobName.value, payload);
     confirmVisible.value = false;
@@ -866,6 +915,7 @@ async function submitConfirm(payload: {
       confirmResult.value = job.value.lastHealthCheck;
     }
   } finally {
+    stopHealthCheckProgressPolling();
     confirmConfirming.value = false;
   }
 }
@@ -1101,6 +1151,8 @@ watch(jobName, () => {
   cancelVisible.value = false;
   rewriteDecisionError.value = null;
   confirmVisible.value = false;
+  stopHealthCheckProgressPolling();
+  confirmProgress.value = null;
   rollbackVisible.value = false;
   rescanVisible.value = false;
   forceFinalizeVisible.value = false;
@@ -1112,6 +1164,7 @@ watch(jobName, () => {
 onBeforeUnmount(() => {
   disposed = true;
   stopPolling();
+  stopHealthCheckProgressPolling();
 });
 </script>
 
@@ -1916,6 +1969,7 @@ onBeforeUnmount(() => {
       :visible="confirmVisible"
       :job="job"
       :result="confirmResult"
+      :progress="confirmProgress"
       :checking="confirmChecking"
       :confirming="confirmConfirming"
       :error="confirmError"

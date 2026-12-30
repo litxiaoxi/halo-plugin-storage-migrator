@@ -70,6 +70,14 @@ public class ConfirmControlService {
         return healthCheckService.healthCheck(jobName);
     }
 
+    /** {@code GET /jobs/{name}/health-check/progress}. */
+    public Mono<cn.litx.storagemigrator.web.dto.HealthCheckProgressView> healthCheckProgress(
+        String jobName) {
+        return client.fetch(MigrationJob.class, jobName)
+            .switchIfEmpty(Mono.error(() -> MigrationException.jobNotFound(jobName)))
+            .map(job -> healthCheckService.healthCheckProgress(jobName));
+    }
+
     /** {@code POST /jobs/{name}/confirm}. */
     public Mono<JobDetail> confirm(String jobName, ConfirmRequest request, String operator) {
         var req = request == null ? new ConfirmRequest() : request;

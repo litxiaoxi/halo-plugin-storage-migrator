@@ -43,6 +43,8 @@ import run.halo.app.core.extension.attachment.Attachment;
 public class PreviewService {
 
     public static final Duration SCAN_TIMEOUT = Duration.ofSeconds(120);
+    /** Internal batch size. A selection is split across multiple tasks. */
+    public static final int MAX_BATCH_SIZE = 25;
 
     private final MigrationSelectionService selectionService;
     private final RecordScanner recordScanner;
@@ -50,6 +52,11 @@ public class PreviewService {
     public Mono<PreviewResponse> preview(PreviewRequest request) {
         if (request == null) {
             return Mono.error(MigrationException.requestInvalid("body", "required"));
+        }
+        if (request.getAttachmentNames() != null
+            && request.getAttachmentNames().size() > MAX_BATCH_SIZE) {
+            return Mono.error(MigrationException.requestInvalid("attachmentNames",
+                "must_be_a_batch_of_at_most_" + MAX_BATCH_SIZE));
         }
         boolean rewriteReferences = request.getOptions() == null
             || request.getOptions().getRewriteReferences() == null
@@ -68,10 +75,31 @@ public class PreviewService {
                 }
                 return recordScanner.scan(matcher)
                     .collectList()
-                    .timeout(SCAN_TIMEOUT)
                     .map(outcomes -> buildResponse(
                         selection, outcomes, rewriteReferences, computedAt));
-            });
+            })
+            .timeout(SCAN_TIMEOUT);
+    }
+
+    /**
+     * Validates the complete selection (policy ownership and mapping conflicts)
+     * and returns same-lineage live attachments relative to the whole selection.
+     * Batched previews call this once before scanning batches so cross-batch
+     * conflicts and same-lineage classification match a one-shot preview.
+     */
+    public Mono<List<SameLineageLiveAttachmentView>> validatePreviewSelection(
+        String sourcePolicyName, String targetPolicyName, List<String> attachmentNames) {
+        return selectionService.resolve(sourcePolicyName, targetPolicyName, attachmentNames)
+            .map(PreviewService::sameLineageViews);
+    }
+
+    private static List<SameLineageLiveAttachmentView> sameLineageViews(
+        MigrationSelectionService.Selection selection) {
+        return selection.catalog().sameLineageLiveAttachments().stream()
+            .map(item -> new SameLineageLiveAttachmentView(
+                item.attachmentName(), item.lineage(), item.policyName(),
+                item.permalink(), AttachmentLineageService.SAME_LINEAGE_REASON))
+            .toList();
     }
 
     private PreviewResponse emptyResponse(MigrationSelectionService.Selection selection,
@@ -116,11 +144,7 @@ public class PreviewService {
             modelCounts,
             rewriteReferences ? totalReplacements : null);
         var impacts = buildAttachmentImpacts(selection, hits);
-        var sameLineage = selection.catalog().sameLineageLiveAttachments().stream()
-            .map(item -> new SameLineageLiveAttachmentView(
-                item.attachmentName(), item.lineage(), item.policyName(),
-                item.permalink(), AttachmentLineageService.SAME_LINEAGE_REASON))
-            .toList();
+        var sameLineage = sameLineageViews(selection);
         return new PreviewResponse(
             Times.format(computedAt),
             rewriteReferences,

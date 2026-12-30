@@ -34,6 +34,7 @@ const api = vi.hoisted(() => ({
   rollbackResolve: vi.fn(),
   rollbackDisposition: vi.fn(),
   healthCheck: vi.fn(),
+  healthCheckProgress: vi.fn(),
   confirmJob: vi.fn(),
   cleanupRetry: vi.fn(),
   forceFinalizeCleanupItem: vi.fn(),
@@ -103,6 +104,12 @@ describe("JobDetailView", () => {
     api.listJobItems.mockResolvedValue(listPage([], 1, 10, 0));
     api.listJobRewriteItems.mockResolvedValue(listPage([], 1, 10, 0));
     api.getProgress.mockResolvedValue({ available: false, phase: "RUNNING" });
+    api.healthCheckProgress.mockResolvedValue({
+      available: false,
+      running: false,
+      processed: 0,
+      total: 0,
+    });
     api.getNetworkSpeed.mockResolvedValue({
       available: true,
       uploadBytesPerSecond: 1024,
@@ -518,6 +525,75 @@ describe("JobDetailView", () => {
     expect(modalNotice.exists()).toBe(true);
     expect(modalNotice.text()).toContain("图片是否可以正常访问");
     expect(modalNotice.text()).toContain("确认无误");
+  });
+
+  it("shows live health check progress while opening and confirming", async () => {
+    api.getJob.mockResolvedValue(
+      jobDetail("job-1", {
+        phase: "AWAITING_CONFIRM",
+        rewriteReferences: true,
+        items: [itemDetail("item-1")],
+      })
+    );
+    let resolveHealth!: (value: ReturnType<typeof healthCheckResult>) => void;
+    api.healthCheck.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveHealth = resolve;
+        })
+    );
+    api.healthCheckProgress
+      .mockResolvedValueOnce({
+        available: true,
+        running: true,
+        stage: "CHECKING_NEW_ATTACHMENTS",
+        stageLabel: "校验新附件记录与链接",
+        processed: 3,
+        total: 10,
+        percent: 30,
+      })
+      .mockResolvedValueOnce({
+        available: true,
+        running: true,
+        stage: "SAVING_RESULTS",
+        stageLabel: "保存校验结果",
+        processed: 1,
+        total: 2,
+      });
+
+    const { wrapper } = await mountDetail();
+    await byTestId(wrapper, "job-confirm").trigger("click");
+    await flushPromises();
+
+    expect(api.healthCheck).toHaveBeenCalledWith("job-1");
+    expect(api.healthCheckProgress).toHaveBeenCalledWith("job-1");
+    expect(byTestId(wrapper, "confirm-checking").text()).toContain("正在执行健康校验");
+    expect(byTestId(wrapper, "confirm-progress-stage").text()).toBe("校验新附件记录与链接");
+    expect(byTestId(wrapper, "confirm-progress-count").text()).toBe("3 / 10");
+    expect(byTestId(wrapper, "confirm-progress-bar").attributes("aria-valuenow")).toBe("30");
+
+    resolveHealth(healthCheckResult());
+    await flushPromises();
+    expect(byTestId(wrapper, "confirm-checking").exists()).toBe(false);
+
+    await byTestId(wrapper, "confirm-disposition-KEEP_OLD").setValue(true);
+    let resolveConfirm!: (value: ReturnType<typeof jobDetail>) => void;
+    api.confirmJob.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveConfirm = resolve;
+        })
+    );
+    await byTestId(wrapper, "confirm-submit").trigger("click");
+    await flushPromises();
+
+    expect(byTestId(wrapper, "confirm-checking").text()).toContain("正在重新校验并确认");
+    expect(byTestId(wrapper, "confirm-progress-stage").text()).toBe("保存校验结果");
+    expect(byTestId(wrapper, "confirm-progress-count").text()).toBe("1 / 2");
+
+    resolveConfirm(jobDetail("job-1", { phase: "COMPLETED" }));
+    await flushPromises();
+    expect(byTestId(wrapper, "confirm-modal").exists()).toBe(false);
   });
 
   it("blocks confirm on health check failures and requires acks before confirming", async () => {

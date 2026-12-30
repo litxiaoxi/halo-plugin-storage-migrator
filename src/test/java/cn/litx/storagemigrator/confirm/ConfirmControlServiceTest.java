@@ -31,6 +31,7 @@ import cn.litx.storagemigrator.model.UploadState;
 import cn.litx.storagemigrator.rewrite.RewriteCoordinator;
 import cn.litx.storagemigrator.web.MigrationException;
 import cn.litx.storagemigrator.web.dto.ConfirmRequest;
+import cn.litx.storagemigrator.web.dto.HealthCheckProgressView;
 import cn.litx.storagemigrator.web.dto.JobDetail;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -155,6 +156,21 @@ class ConfirmControlServiceTest {
                 assertThat(migrationError.status().value()).isEqualTo(status);
                 assertThat(migrationError.code()).isEqualTo(code);
             });
+    }
+
+    @Test
+    void healthCheckProgressRequiresExistingJob() {
+        assertMigrationError(() -> service.healthCheckProgress("missing").block(),
+            404, "migration.job.notFound");
+        job(JobPhase.AWAITING_CONFIRM, true);
+        var progress = new HealthCheckProgressView();
+        progress.setAvailable(true);
+        progress.setRunning(true);
+        progress.setStage("CHECKING_NEW_ATTACHMENTS");
+        when(healthCheckService.healthCheckProgress("job-1")).thenReturn(progress);
+        var result = service.healthCheckProgress("job-1").block();
+        assertThat(result).isNotNull();
+        assertThat(result.isRunning()).isTrue();
     }
 
     @Test

@@ -565,6 +565,8 @@
 7. 持久化结果：`status.lastHealthCheck`（仅阶段仍为 `AWAITING_CONFIRM` 时写入），并将每项的源检查结果写入对应 `TRANSFERRED` 项（写入失败仅告警）。校验本身不改阶段、不改处置、不删除任何附件。
 8. 返回结果（`passed`（`failures` 为空时为 true）、`failures`、`unverifiable`、`warnings`、`residualReferences`、`oldAttachmentChanges`、`cleanupPreview`、`checkedAt`），即使存在失败也正常返回（由确认接口负责阻止）。
 
+**进度查询** `GET /jobs/{name}/health-check/progress`：只读返回当前任务最近一次健康校验的内存进度，不写入任何数据；任务不存在 404，无记录时 `available=false`。字段包括 `running`、`stage`、`stageLabel`、`processed`、`total`、`percent`、`error` 与起止时间。阶段依次为 `PREPARING`（准备校验）、`CHECKING_NEW_ATTACHMENTS`（校验新附件记录与链接）、`SCANNING_REFERENCES`（扫描残留旧链接引用）、`CHECKING_OLD_ATTACHMENTS`（检查旧附件状态）、`BUILDING_CLEANUP_PREVIEW`（估算旧附件清理范围）、`SAVING_RESULTS`（保存校验结果），结束后为 `COMPLETED` 或 `FAILED`。8.2 确认流程中重新执行的健康校验同样更新该进度；进度不持久化，最终结果仍以 `lastHealthCheck` 为准。控制台在「确认无误」弹窗中轮询该接口展示阶段、已处理 / 总数与进度条。
+
 ### 8.2 确认无误 `POST /jobs/{name}/confirm`
 
 严格按以下顺序校验与处理：

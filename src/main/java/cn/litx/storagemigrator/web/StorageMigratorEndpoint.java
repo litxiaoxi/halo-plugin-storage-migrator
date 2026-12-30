@@ -1,5 +1,7 @@
 package cn.litx.storagemigrator.web;
 
+import cn.litx.storagemigrator.analysis.AnalysisDtos;
+import cn.litx.storagemigrator.analysis.AnalysisService;
 import cn.litx.storagemigrator.confirm.ConfirmControlService;
 import cn.litx.storagemigrator.confirm.ForceFinalizeService;
 import cn.litx.storagemigrator.job.CleanupRetryService;
@@ -100,6 +102,7 @@ public class StorageMigratorEndpoint implements CustomEndpoint {
     private final ForceFinalizeService forceFinalizeService;
     private final NetworkSpeedService networkSpeedService;
     private final AttachmentMigrationStatusService attachmentStatusService;
+    private final AnalysisService analysisService;
 
     @Override
     public GroupVersion groupVersion() {
@@ -124,7 +127,7 @@ public class StorageMigratorEndpoint implements CustomEndpoint {
                 query(builder, "mediaType", "Filter by media type.", false, String.class);
                 query(builder, "groupName", "Filter by attachment group.", false, String.class);
                 query(builder, "status", "Filter by migration status.", false, String.class);
-                query(builder, "page", "Page number starting from 1; 0 disables pagination.",
+                query(builder, "page", "Page number starting from 1.",
                     false, Integer.class);
                 query(builder, "size", "Page size, 1..200.", false, Integer.class);
             })
@@ -140,6 +143,44 @@ public class StorageMigratorEndpoint implements CustomEndpoint {
             .GET("network-speed", this::networkSpeed,
                 op("GetNetworkSpeed", "Sample aggregate host network speed.",
                     NetworkSpeedSnapshot.class))
+            .POST("selections", this::createSelection,
+                op("CreateSelection", "Create an empty attachment selection snapshot.",
+                    AnalysisDtos.SelectionView.class))
+            .POST("selections/{name}/names", this::appendSelectionNames,
+                op("AppendSelectionNames", "Append one bounded page to a selection.",
+                    AnalysisDtos.SelectionView.class))
+            .POST("selections/{name}/finalize", this::finalizeSelection,
+                op("FinalizeSelection", "Freeze a selection before starting an analysis.",
+                    AnalysisDtos.SelectionView.class))
+            .GET("selections/{name}", this::getSelection,
+                op("GetSelection", "Read selection progress and total.",
+                    AnalysisDtos.SelectionView.class))
+            .POST("analyses", this::createAnalysis,
+                op("CreateAnalysis", "Queue a batched precheck or impact analysis.",
+                    AnalysisDtos.AnalysisView.class))
+            .GET("analyses/{name}", this::getAnalysis,
+                op("GetAnalysis", "Read analysis progress.", AnalysisDtos.AnalysisView.class))
+            .POST("analyses/{name}/cancel", this::cancelAnalysis,
+                op("CancelAnalysis", "Stop an analysis after its current batch.",
+                    AnalysisDtos.AnalysisView.class))
+            .POST("analyses/{name}/retry", this::retryAnalysis,
+                op("RetryAnalysis", "Retry the failed batch of an analysis.",
+                    AnalysisDtos.AnalysisView.class))
+            .GET("analyses/{name}/precheck", this::precheckPage,
+                op("GetPrecheckPage", "Read one page of precheck results.",
+                    AnalysisDtos.PrecheckPage.class))
+            .GET("analyses/{name}/records", this::previewRecordPage,
+                op("GetPreviewRecordPage", "Read one page of merged impact records.",
+                    AnalysisDtos.PreviewRecordPage.class))
+            .GET("analyses/{name}/impacts", this::impactPage,
+                op("GetImpactPage", "Read one page of per-attachment impact counts.",
+                    AnalysisDtos.ImpactPage.class))
+            .GET("analyses/{name}/errors", this::previewErrorsPage,
+                op("GetPreviewErrorPage", "Read one page of reference scan errors.",
+                    AnalysisDtos.ErrorPage.class))
+            .GET("analyses/{name}/summary", this::previewSummary,
+                op("GetPreviewSummary", "Read the completed impact summary.",
+                    AnalysisDtos.PreviewFinal.class))
             .POST("precheck", this::precheck, builder -> {
                 base(builder, "PrecheckMigration",
                     "Run target policy compatibility and source reachability precheck.",
@@ -293,6 +334,12 @@ public class StorageMigratorEndpoint implements CustomEndpoint {
                     HealthCheckResult.class);
                 path(builder, "name", "Migration job metadata.name.");
             })
+            .GET("jobs/{name}/health-check/progress", this::healthCheckProgressJob, builder -> {
+                base(builder, "GetHealthCheckProgress",
+                    "Read real-time progress of the confirmation health check.",
+                    cn.litx.storagemigrator.web.dto.HealthCheckProgressView.class);
+                path(builder, "name", "Migration job metadata.name.");
+            })
             .POST("jobs/{name}/confirm", afterMutation(this::confirmJob), builder -> {
                 base(builder, "ConfirmJob",
                     "Confirm the migration result and choose old attachment disposition.",
@@ -388,7 +435,8 @@ public class StorageMigratorEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> attachmentReferenceStats(ServerRequest request) {
         return ApiErrorResponder.ok(request.bodyToMono(AttachmentReferenceStatsRequest.class)
             .switchIfEmpty(Mono.error(MigrationException.requestInvalid("body", "required")))
-            .flatMap(body -> attachmentQueryService.referenceStats(body.getAttachmentNames())));
+            .flatMap(body -> attachmentQueryService.referenceStats(body.getAttachmentNames(),
+                body.isRefresh())));
     }
 
     private Mono<ServerResponse> jobSameLineageAttachments(ServerRequest request) {
@@ -400,6 +448,112 @@ public class StorageMigratorEndpoint implements CustomEndpoint {
         return ApiErrorResponder.ok(
             Mono.fromCallable(networkSpeedService::sample)
                 .subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private Mono<ServerResponse> createSelection(ServerRequest request) {
+        return ApiErrorResponder.ok(
+            request.bodyToMono(AnalysisDtos.SelectionCreateRequest.class)
+                .switchIfEmpty(Mono.error(
+                    MigrationException.requestInvalid("body", "required")))
+                .flatMap(body -> currentOperator(request)
+                    .flatMap(operator -> Mono.fromCallable(() ->
+                        analysisService.createSelection(body, operator))
+                        .subscribeOn(Schedulers.boundedElastic()))));
+    }
+
+    private Mono<ServerResponse> appendSelectionNames(ServerRequest request) {
+        return ApiErrorResponder.ok(
+            request.bodyToMono(AnalysisDtos.SelectionNamesRequest.class)
+                .switchIfEmpty(Mono.error(
+                    MigrationException.requestInvalid("body", "required")))
+                .flatMap(body -> Mono.fromCallable(() ->
+                    analysisService.appendNames(request.pathVariable("name"), body))
+                    .subscribeOn(Schedulers.boundedElastic())));
+    }
+
+    private Mono<ServerResponse> finalizeSelection(ServerRequest request) {
+        return ApiErrorResponder.ok(Mono.fromCallable(() ->
+            analysisService.finalizeSelection(request.pathVariable("name"), false))
+            .subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private Mono<ServerResponse> getSelection(ServerRequest request) {
+        return ApiErrorResponder.ok(Mono.fromCallable(() ->
+            analysisService.selection(request.pathVariable("name")))
+            .subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private Mono<ServerResponse> createAnalysis(ServerRequest request) {
+        return ApiErrorResponder.ok(
+            request.bodyToMono(AnalysisDtos.AnalysisCreateRequest.class)
+                .switchIfEmpty(Mono.error(
+                    MigrationException.requestInvalid("body", "required")))
+                .flatMap(body -> currentOperator(request)
+                    .flatMap(operator -> Mono.fromCallable(() ->
+                        analysisService.createTask(body, operator))
+                        .subscribeOn(Schedulers.boundedElastic()))));
+    }
+
+    private Mono<ServerResponse> getAnalysis(ServerRequest request) {
+        return ApiErrorResponder.ok(Mono.fromCallable(() ->
+            analysisService.task(request.pathVariable("name")))
+            .subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private Mono<ServerResponse> cancelAnalysis(ServerRequest request) {
+        return ApiErrorResponder.ok(Mono.fromCallable(() ->
+            analysisService.cancel(request.pathVariable("name")))
+            .subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private Mono<ServerResponse> retryAnalysis(ServerRequest request) {
+        return ApiErrorResponder.ok(Mono.fromCallable(() ->
+            analysisService.retry(request.pathVariable("name")))
+            .subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private Mono<ServerResponse> precheckPage(ServerRequest request) {
+        return ApiErrorResponder.ok(Mono.fromCallable(() ->
+            analysisService.precheckPage(request.pathVariable("name"),
+                page(request), 20))
+            .subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private Mono<ServerResponse> previewRecordPage(ServerRequest request) {
+        return ApiErrorResponder.ok(Mono.fromCallable(() ->
+            analysisService.previewPage(request.pathVariable("name"),
+                page(request), 50))
+            .subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private Mono<ServerResponse> impactPage(ServerRequest request) {
+        return ApiErrorResponder.ok(Mono.fromCallable(() ->
+            analysisService.impactPage(request.pathVariable("name"),
+                page(request), 50))
+            .subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private Mono<ServerResponse> previewErrorsPage(ServerRequest request) {
+        return ApiErrorResponder.ok(Mono.fromCallable(() ->
+            analysisService.errorsPage(request.pathVariable("name"),
+                page(request), 50))
+            .subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private Mono<ServerResponse> previewSummary(ServerRequest request) {
+        return ApiErrorResponder.ok(Mono.fromCallable(() ->
+            analysisService.previewFinal(request.pathVariable("name")))
+            .subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private static int page(ServerRequest request) {
+        return request.queryParam("page").map(value -> {
+            try {
+                return Integer.parseInt(value);
+            } catch (NumberFormatException ignored) {
+                throw MigrationException.requestInvalid("page", "must_be_positive");
+            }
+        }).orElse(1);
     }
 
     private Mono<ServerResponse> precheck(ServerRequest request) {
@@ -558,6 +712,11 @@ public class StorageMigratorEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> healthCheckJob(ServerRequest request) {
         return ApiErrorResponder.ok(Mono.defer(
             () -> confirmControlService.healthCheck(request.pathVariable("name"))));
+    }
+
+    private Mono<ServerResponse> healthCheckProgressJob(ServerRequest request) {
+        return ApiErrorResponder.ok(Mono.defer(
+            () -> confirmControlService.healthCheckProgress(request.pathVariable("name"))));
     }
 
     private Mono<ServerResponse> confirmJob(ServerRequest request) {

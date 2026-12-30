@@ -62,6 +62,10 @@ public class AttachmentQueryService {
 
     public Mono<ListResult<AttachmentSummary>> list(String policyName, String keyword,
         String mediaType, String groupName, String status, PageParams pageParams) {
+        if (pageParams == null || !pageParams.isPaged()) {
+            return Mono.error(MigrationException.requestInvalid("page",
+                "must_be_a_page_starting_from_1"));
+        }
         var policy = Texts.trimToNull(policyName);
         if (policy == null) {
             return Mono.error(MigrationException.requestInvalid("policy", "required"));
@@ -137,14 +141,23 @@ public class AttachmentQueryService {
      * not blocked by a full-site record scan).
      */
     public Mono<Map<String, ReferenceStats>> referenceStats(List<String> attachmentNames) {
+        return referenceStats(attachmentNames, false);
+    }
+
+    public Mono<Map<String, ReferenceStats>> referenceStats(List<String> attachmentNames,
+        boolean refresh) {
         var names = new LinkedHashSet<String>();
         if (attachmentNames != null) {
             for (var raw : attachmentNames) {
                 var name = Texts.trimToNull(raw);
-                if (name != null && names.size() < PageParams.ATTACHMENT_MAX_SIZE) {
+                if (name != null) {
                     names.add(name);
                 }
             }
+        }
+        if (names.size() > PageParams.ATTACHMENT_MAX_SIZE) {
+            return Mono.error(MigrationException.requestInvalid("attachmentNames",
+                "must_contain_at_most_" + PageParams.ATTACHMENT_MAX_SIZE + "_items"));
         }
         if (names.isEmpty()) {
             return Mono.just(Map.of());
@@ -162,7 +175,7 @@ public class AttachmentQueryService {
                 }
                 return urlService.listAllAttachments()
                     .flatMap(allAttachments -> referenceStatsService.statsFor(selected,
-                        allAttachments));
+                        allAttachments, refresh));
             });
     }
 

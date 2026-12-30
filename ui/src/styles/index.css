@@ -1393,6 +1393,28 @@
     background-color: var(--ui-color-foreground-muted);
   }
 
+  @keyframes sm-progress-indeterminate {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(300%);
+    }
+  }
+
+  .sm-progress-fill--indeterminate {
+    width: 35%;
+    animation: sm-progress-indeterminate 1.2s ease-in-out infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sm-progress-fill--indeterminate {
+      animation: none;
+      width: 100%;
+      opacity: 0.45;
+    }
+  }
+
   .sm-progress-mini {
     width: 100%;
     height: 0.25rem;

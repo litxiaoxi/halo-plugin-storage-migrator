@@ -26,5 +26,11 @@ export interface AttachmentReferenceStatsRequest {
      * @memberof AttachmentReferenceStatsRequest
      */
     'attachmentNames'?: Array<string>;
+    /**
+     *
+     * @type {boolean}
+     * @memberof AttachmentReferenceStatsRequest
+     */
+    'refresh'?: boolean;
 }
 

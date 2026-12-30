@@ -368,6 +368,21 @@ export type HealthCheckResult = Override<
   }
 >;
 
+export interface HealthCheckProgress {
+  available: boolean;
+  running: boolean;
+  jobName?: string;
+  stage?: string;
+  stageLabel?: string;
+  processed: number;
+  total: number;
+  percent?: number | null;
+  startedAt?: string;
+  updatedAt?: string;
+  completedAt?: string;
+  error?: string;
+}
+
 export type JobDetail = Override<
   WithRequired<
     Gen.JobDetail,
@@ -482,4 +497,79 @@ export interface ApiErrorBody {
   code: string;
   message: string;
   details?: Record<string, unknown>;
+}
+
+// ------------------------------------------------------- batched analysis
+export interface SelectionView {
+  id: string;
+  sourcePolicyName: string;
+  targetPolicyName: string;
+  total: number;
+  partCount: number;
+  finalized: boolean;
+  createdAt?: string;
+}
+
+export interface AnalysisView {
+  id: string;
+  type: "PRECHECK" | "PREVIEW";
+  status: "PENDING" | "RUNNING" | "FINALIZING" | "COMPLETED" | "FAILED" | "CANCELLED";
+  sourcePolicyName: string;
+  targetPolicyName: string;
+  selectionId: string;
+  compatibleSelectionId?: string;
+  total: number;
+  processed: number;
+  attempts: number;
+  error?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  precheck?: { pageCount: number; total: number };
+  records?: { pageCount: number; total: number };
+  impacts?: { pageCount: number; total: number };
+  errors?: { pageCount: number; total: number };
+}
+
+export interface PrecheckPage {
+  page: number;
+  size: number;
+  pageCount: number;
+  total: number;
+  complete: boolean;
+  items: PrecheckItem[];
+  warnings: SourceWarning[];
+  targetPolicy?: PolicySummary;
+  summaryCompatible?: string;
+  summaryIncompatible?: string;
+}
+
+export interface PreviewRecordPage {
+  page: number;
+  size: number;
+  pageCount: number;
+  total: number;
+  complete: boolean;
+  records: PreviewRecord[];
+}
+
+export interface ImpactPage {
+  page: number;
+  size: number;
+  pageCount: number;
+  total: number;
+  items: AttachmentImpact[];
+}
+
+export interface PreviewErrorPage {
+  page: number;
+  size: number;
+  pageCount: number;
+  total: number;
+  items: ScanErrorView[];
+}
+
+export interface PreviewFinal {
+  summary: PreviewSummary;
+  sameLineage: SameLineageLiveAttachmentView[];
+  errorCount: number;
 }

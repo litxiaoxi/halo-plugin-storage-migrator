@@ -13,6 +13,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import cn.litx.storagemigrator.analysis.AnalysisWorker;
 import cn.litx.storagemigrator.extension.MigrationJob;
 import cn.litx.storagemigrator.extension.MigrationLock;
 import cn.litx.storagemigrator.job.BackgroundTaskRegistry;
@@ -38,7 +39,7 @@ class StorageMigratorPluginTest {
         var recoveryScheduler = mock(RecoveryScheduler.class);
         var backgroundTasks = mock(BackgroundTaskRegistry.class);
         var plugin = new StorageMigratorPlugin(context, schemeManager, recoveryScheduler,
-            backgroundTasks);
+            backgroundTasks, mock(AnalysisWorker.class));
 
         Thread.currentThread().interrupt();
         assertDoesNotThrow(plugin::start);
@@ -56,7 +57,7 @@ class StorageMigratorPluginTest {
         var recoveryScheduler = mock(RecoveryScheduler.class);
         var backgroundTasks = mock(BackgroundTaskRegistry.class);
         var plugin = new StorageMigratorPlugin(context, schemeManager, recoveryScheduler,
-            backgroundTasks);
+            backgroundTasks, mock(AnalysisWorker.class));
 
         plugin.stop();
 
@@ -74,7 +75,7 @@ class StorageMigratorPluginTest {
         var recoveryScheduler = mock(RecoveryScheduler.class);
         var backgroundTasks = mock(BackgroundTaskRegistry.class);
         var plugin = new StorageMigratorPlugin(context, schemeManager, recoveryScheduler,
-            backgroundTasks);
+            backgroundTasks, mock(AnalysisWorker.class));
 
         var attempts = new AtomicInteger();
         doAnswer(invocation -> {
@@ -100,7 +101,7 @@ class StorageMigratorPluginTest {
         var recoveryScheduler = mock(RecoveryScheduler.class);
         var backgroundTasks = mock(BackgroundTaskRegistry.class);
         var plugin = new StorageMigratorPlugin(context, schemeManager, recoveryScheduler,
-            backgroundTasks);
+            backgroundTasks, mock(AnalysisWorker.class));
 
         var failure = new IllegalStateException("boom");
         doThrow(failure).when(schemeManager).register(any(Class.class));

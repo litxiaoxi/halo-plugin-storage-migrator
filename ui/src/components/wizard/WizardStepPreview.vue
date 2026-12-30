@@ -33,6 +33,7 @@ const props = defineProps<{
   error: MigrationApiError | null;
   result: PreviewResponse | null;
   submitError: SubmitErrorView | null;
+  loadingLabel?: string;
 }>();
 
 const emit = defineEmits<{
@@ -189,7 +190,7 @@ function safeLink(permalink?: string | null): string | undefined {
 
 <template>
   <div class="flex flex-col gap-4">
-    <LoadingState v-if="loading" label="正在计算影响面…" />
+    <LoadingState v-if="loading" :label="loadingLabel || '正在计算影响面…'" />
 
     <ErrorState
       v-else-if="error"

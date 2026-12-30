@@ -110,6 +110,26 @@ public class ExtensionOps {
             run.halo.app.extension.PageRequestImpl.of(page + 1, size, BY_NAME));
     }
 
+    /**
+     * Name of the first item (ordered by name, without a state filter) of a
+     * job. Used to detect legacy {@code item-*} naming, whose name order does
+     * not match selection order.
+     */
+    public Mono<java.util.Optional<String>> firstItemName(String jobName) {
+        if (Texts.isBlank(jobName)) {
+            return Mono.just(java.util.Optional.empty());
+        }
+        var options = ListOptions.builder()
+            .fieldQuery(Queries.equal("spec.jobName", jobName))
+            .build();
+        return client.listBy(MigrationItem.class, options,
+                run.halo.app.extension.PageRequestImpl.of(1, 1, BY_NAME))
+            .map(result -> result.getItems().isEmpty()
+                ? java.util.Optional.<String>empty()
+                : java.util.Optional.ofNullable(result.getItems().get(0).getMetadata())
+                    .map(metadata -> metadata.getName()));
+    }
+
     /** One database page of rewrite items for a job, optionally filtered by state. */
     public Mono<run.halo.app.extension.ListResult<RewriteItem>> pageRewriteItems(
         String jobName, String state, int page, int size) {

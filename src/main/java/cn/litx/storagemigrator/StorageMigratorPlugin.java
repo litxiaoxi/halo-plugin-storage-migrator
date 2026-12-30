@@ -1,5 +1,6 @@
 package cn.litx.storagemigrator;
 
+import cn.litx.storagemigrator.analysis.AnalysisWorker;
 import cn.litx.storagemigrator.extension.AttachmentMigrationState;
 import cn.litx.storagemigrator.extension.MigrationItem;
 import cn.litx.storagemigrator.extension.MigrationJob;
@@ -28,13 +29,16 @@ public class StorageMigratorPlugin extends BasePlugin {
     private final SchemeManager schemeManager;
     private final RecoveryScheduler recoveryScheduler;
     private final BackgroundTaskRegistry backgroundTasks;
+    private final AnalysisWorker analysisWorker;
 
     public StorageMigratorPlugin(PluginContext pluginContext, SchemeManager schemeManager,
-        RecoveryScheduler recoveryScheduler, BackgroundTaskRegistry backgroundTasks) {
+        RecoveryScheduler recoveryScheduler, BackgroundTaskRegistry backgroundTasks,
+        AnalysisWorker analysisWorker) {
         super(pluginContext);
         this.schemeManager = schemeManager;
         this.recoveryScheduler = recoveryScheduler;
         this.backgroundTasks = backgroundTasks;
+        this.analysisWorker = analysisWorker;
     }
 
     @Override
@@ -42,6 +46,7 @@ public class StorageMigratorPlugin extends BasePlugin {
         registerSchemesResiliently();
         backgroundTasks.open();
         recoveryScheduler.start();
+        analysisWorker.start();
         log.info("Storage migrator plugin {} v{} started", context.getName(), context.getVersion());
     }
 
@@ -49,6 +54,7 @@ public class StorageMigratorPlugin extends BasePlugin {
     public void stop() {
         // Cancel every plugin-owned background subscription before the class
         // loader goes away; in-flight runners must not outlive stop().
+        analysisWorker.stop();
         backgroundTasks.close();
         recoveryScheduler.stop();
         unregisterSafely(AttachmentMigrationState.class);
@@ -119,6 +125,11 @@ public class StorageMigratorPlugin extends BasePlugin {
             specs.add(IndexSpecs.<MigrationItem, String>single("spec.targetPolicyName", String.class)
                 .indexFunc(item -> item.getSpec() == null ? null : item.getSpec().getTargetPolicyName())
                 .nullable(true).build());
+            specs.add(IndexSpecs.<MigrationItem, String>single("status.uploadState", String.class)
+                .indexFunc(item -> item.getStatus() == null
+                    || item.getStatus().getUploadState() == null
+                    ? null : item.getStatus().getUploadState().name())
+                .nullable(true).build());
         });
         schemeManager.register(RewriteItem.class, specs -> {
             specs.add(IndexSpecs.<RewriteItem, String>single("spec.jobName", String.class)
@@ -126,6 +137,11 @@ public class StorageMigratorPlugin extends BasePlugin {
                 .nullable(true).build());
             specs.add(IndexSpecs.<RewriteItem, String>single("spec.kind", String.class)
                 .indexFunc(item -> item.getSpec() == null ? null : item.getSpec().getKind())
+                .nullable(true).build());
+            specs.add(IndexSpecs.<RewriteItem, String>single("status.state", String.class)
+                .indexFunc(item -> item.getStatus() == null
+                    || item.getStatus().getState() == null
+                    ? null : item.getStatus().getState().name())
                 .nullable(true).build());
         });
         schemeManager.register(AttachmentMigrationState.class, specs ->

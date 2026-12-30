@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { VButton, VCard, VPageHeader, VPageShell } from "@halo-dev/components";
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import RiArrowLeftLine from "~icons/ri/arrow-left-line";
 import RiArrowRightLine from "~icons/ri/arrow-right-line";
@@ -20,6 +20,8 @@ import type {
   PolicySummary,
   PrecheckResponse,
   PreviewResponse,
+  ReferenceStats,
+  AnalysisView,
 } from "@/api/types";
 import StepNav, { type StepItem } from "@/components/common/StepNav.vue";
 import WizardStepAttachments from "@/components/wizard/WizardStepAttachments.vue";
@@ -33,6 +35,7 @@ import {
 } from "@/utils/wizard";
 
 const ATTACHMENT_PAGE_SIZE = 10;
+const REFERENCE_STATS_BATCH_SIZE = 200;
 
 const STEPS: StepItem[] = [
   {
@@ -144,11 +147,15 @@ async function fetchReferenceStats(listRequestId: number, names: string[]) {
   referenceStatsLoading.value = true;
   referenceStatsError.value = false;
   try {
-    const stats = await storageMigratorApi.attachmentReferenceStats({
-      attachmentNames: names,
-    });
-    if (seq !== referenceStatsSeq || listRequestId !== attachmentSeq) return;
-    const byName = stats ?? {};
+    const byName: Record<string, ReferenceStats> = {};
+    for (let offset = 0; offset < names.length; offset += REFERENCE_STATS_BATCH_SIZE) {
+      const stats = await storageMigratorApi.attachmentReferenceStats({
+        attachmentNames: names.slice(offset, offset + REFERENCE_STATS_BATCH_SIZE),
+        refresh: true,
+      });
+      if (seq !== referenceStatsSeq || listRequestId !== attachmentSeq) return;
+      Object.assign(byName, stats ?? {});
+    }
     // Missing entries (e.g. an attachment deleted between listing and stats)
     // must not render as zero references; mark them unavailable instead.
     const incomplete = names.some((name) => !byName[name]);
@@ -234,22 +241,29 @@ async function handleSelectAllPolicy() {
   const seq = ++selectAllSeq;
   selectingAll.value = true;
   try {
-    const result = await storageMigratorApi.listAttachments({
-      policy,
-      keyword: keyword.value || undefined,
-      mediaType: mediaType.value || undefined,
-      groupName: groupName.value || undefined,
-      page: 0,
-    });
-    if (seq !== selectAllSeq || policy !== sourcePolicyName.value) return;
-    const items = result.items ?? [];
-    const nextSizes = { ...attachmentSizes.value };
+    // Never request every attachment in one response. Walk the bounded pages
+    // and keep only names/sizes; analysis itself runs in server-side batches.
+    let page = 1;
     const nextNames = new Set(selectedNames.value);
-    for (const item of items) {
-      nextNames.add(item.name);
-      if (typeof item.size === "number") {
-        nextSizes[item.name] = item.size;
+    const nextSizes = { ...attachmentSizes.value };
+    while (true) {
+      const result = await storageMigratorApi.listAttachments({
+        policy,
+        keyword: keyword.value || undefined,
+        mediaType: mediaType.value || undefined,
+        groupName: groupName.value || undefined,
+        page,
+        size: 200,
+      });
+      if (seq !== selectAllSeq || policy !== sourcePolicyName.value) return;
+      for (const item of result.items ?? []) {
+        nextNames.add(item.name);
+        if (typeof item.size === "number") {
+          nextSizes[item.name] = item.size;
+        }
       }
+      if (page >= (result.totalPages || 1)) break;
+      page += 1;
     }
     attachmentSizes.value = nextSizes;
     selectedNames.value = [...nextNames];
@@ -334,6 +348,127 @@ function onAcceptedUpdate(value: string[]) {
   acceptedNames.value = [...new Set(value)].filter((name) => compatible.has(name));
 }
 
+// ------------------------------------------------------- batched analyses
+const supportsBatchedAnalysis =
+  typeof (storageMigratorApi as unknown as { createAnalysis?: unknown })
+    .createAnalysis === "function";
+let activePrecheckTaskId: string | null = null;
+let activePreviewTaskId: string | null = null;
+
+function cancelTaskQuietly(taskId: string | null) {
+  if (!taskId) return;
+  void storageMigratorApi.cancelAnalysis(taskId).catch(() => undefined);
+}
+
+function sleep(milliseconds: number) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function createSelectionSnapshot(
+  names: string[],
+  isCurrent: () => boolean
+): Promise<string> {
+  const selection = await storageMigratorApi.createSelection({
+    sourcePolicyName: sourcePolicyName.value,
+    targetPolicyName: targetPolicyName.value,
+  });
+  if (!isCurrent()) {
+    throw new Error("stale");
+  }
+  for (let offset = 0; offset < names.length; offset += 200) {
+    if (!isCurrent()) throw new Error("stale");
+    await storageMigratorApi.appendSelectionNames(
+      selection.id,
+      names.slice(offset, offset + 200)
+    );
+  }
+  if (!isCurrent()) throw new Error("stale");
+  await storageMigratorApi.finalizeSelection(selection.id);
+  return selection.id;
+}
+
+async function waitForAnalysis(
+  taskId: string,
+  isCurrent: () => boolean,
+  onProgress?: (task: AnalysisView) => void
+): Promise<AnalysisView> {
+  while (true) {
+    if (!isCurrent()) {
+      cancelTaskQuietly(taskId);
+      throw new Error("stale");
+    }
+    const task = await storageMigratorApi.getAnalysis(taskId);
+    if (task.status === "COMPLETED") return task;
+    if (task.status === "FAILED") {
+      throw new Error(task.error || "分析批次执行失败");
+    }
+    if (task.status === "CANCELLED") {
+      throw new Error("分析已取消");
+    }
+    onProgress?.(task);
+    await sleep(400);
+  }
+}
+
+async function loadCombinedPrecheck(
+  task: AnalysisView
+): Promise<PrecheckResponse> {
+  const pageCount = task.precheck?.pageCount ?? 0;
+  const items: PrecheckResponse["items"] = [];
+  const sourceWarnings: PrecheckResponse["sourceWarnings"] = [];
+  let targetPolicy: PrecheckResponse["targetPolicy"] | undefined;
+  let compatible = 0;
+  let incompatible = 0;
+  for (let page = 1; page <= pageCount; page += 1) {
+    const result = await storageMigratorApi.getPrecheckPage(task.id, page);
+    items.push(...(result.items ?? []));
+    sourceWarnings.push(...(result.warnings ?? []));
+    targetPolicy = targetPolicy ?? result.targetPolicy;
+    compatible = Number(result.summaryCompatible ?? compatible);
+    incompatible = Number(result.summaryIncompatible ?? incompatible);
+  }
+  if (!targetPolicy) {
+    throw new Error("预检未返回目标策略信息");
+  }
+  return {
+    sourcePolicyName: task.sourcePolicyName,
+    targetPolicyName: task.targetPolicyName,
+    checkedAt: task.updatedAt ?? "",
+    targetPolicy,
+    items,
+    sourceWarnings,
+    summary: { compatible, incompatible },
+  } as PrecheckResponse;
+}
+
+async function loadCombinedPreview(task: AnalysisView): Promise<PreviewResponse> {
+  const summary = await storageMigratorApi.getPreviewSummary(task.id);
+  const records: PreviewResponse["records"] = [];
+  for (let page = 1; page <= (task.records?.pageCount ?? 0); page += 1) {
+    const result = await storageMigratorApi.getPreviewRecordPage(task.id, page);
+    records.push(...(result.records ?? []));
+  }
+  const attachments: PreviewResponse["attachments"] = [];
+  for (let page = 1; page <= (task.impacts?.pageCount ?? 0); page += 1) {
+    const result = await storageMigratorApi.getImpactPage(task.id, page);
+    attachments.push(...(result.items ?? []));
+  }
+  const scanErrors: PreviewResponse["scanErrors"] = [];
+  for (let page = 1; page <= (task.errors?.pageCount ?? 0); page += 1) {
+    const result = await storageMigratorApi.getPreviewErrorPage(task.id, page);
+    scanErrors.push(...(result.items ?? []));
+  }
+  return {
+    computedAt: task.updatedAt ?? "",
+    rewriteReferences: true,
+    summary: summary.summary,
+    records,
+    attachments,
+    sameLineageLiveAttachments: summary.sameLineage ?? [],
+    scanErrors,
+  } as PreviewResponse;
+}
+
 // -------------------------------------------------------------- precheck
 const precheckKey = computed(
   () =>
@@ -344,6 +479,7 @@ const precheckKey = computed(
 const precheckResult = ref<PrecheckResponse | null>(null);
 const precheckResultKey = ref<string | null>(null);
 const precheckLoading = ref(false);
+const precheckProgressLabel = ref("");
 const precheckError = ref<MigrationApiError | null>(null);
 let precheckSeq = 0;
 
@@ -353,6 +489,8 @@ const precheckValid = computed(
 
 function invalidatePrecheck() {
   precheckSeq += 1;
+  cancelTaskQuietly(activePrecheckTaskId);
+  activePrecheckTaskId = null;
   precheckResult.value = null;
   precheckResultKey.value = null;
   precheckError.value = null;
@@ -365,15 +503,50 @@ async function loadPrecheck() {
   }
   const key = precheckKey.value;
   const requestId = ++precheckSeq;
+  const isCurrent = () => requestId === precheckSeq;
   precheckLoading.value = true;
   precheckError.value = null;
+  if (!supportsBatchedAnalysis) {
+    try {
+      const result = await storageMigratorApi.precheck({
+        sourcePolicyName: sourcePolicyName.value,
+        targetPolicyName: targetPolicyName.value,
+        attachmentNames: [...selectedNames.value],
+      });
+      if (!isCurrent()) return;
+      precheckResult.value = result;
+      precheckResultKey.value = key;
+      acceptedNames.value = (result.items ?? [])
+        .filter((item) => item.result === "COMPATIBLE")
+        .map((item) => item.attachmentName);
+    } catch (error) {
+      if (!isCurrent()) return;
+      precheckResult.value = null;
+      precheckResultKey.value = null;
+      precheckError.value = normalizeApiError(error, "兼容性预检失败");
+    } finally {
+      if (requestId === precheckSeq) precheckLoading.value = false;
+    }
+    return;
+  }
   try {
-    const result = await storageMigratorApi.precheck({
-      sourcePolicyName: sourcePolicyName.value,
-      targetPolicyName: targetPolicyName.value,
-      attachmentNames: [...selectedNames.value],
+    const selectionId = await createSelectionSnapshot(
+      [...selectedNames.value],
+      isCurrent
+    );
+    if (!isCurrent()) return;
+    const task = await storageMigratorApi.createAnalysis({
+      type: "PRECHECK",
+      selectionId,
     });
-    if (requestId !== precheckSeq) return;
+    activePrecheckTaskId = task.id;
+    const finished = await waitForAnalysis(task.id, isCurrent, (current) => {
+      precheckProgressLabel.value = `正在分批预检 ${current.processed} / ${current.total}`;
+    });
+    if (!isCurrent()) return;
+    activePrecheckTaskId = null;
+    const result = await loadCombinedPrecheck(finished);
+    if (!isCurrent()) return;
     precheckResult.value = result;
     precheckResultKey.value = key;
     precheckError.value = null;
@@ -381,7 +554,7 @@ async function loadPrecheck() {
       .filter((item) => item.result === "COMPATIBLE")
       .map((item) => item.attachmentName);
   } catch (error) {
-    if (requestId !== precheckSeq) return;
+    if (!isCurrent()) return;
     precheckResult.value = null;
     precheckResultKey.value = null;
     precheckError.value = normalizeApiError(error, "兼容性预检失败");
@@ -406,6 +579,7 @@ const previewKey = computed(
 const previewResult = ref<PreviewResponse | null>(null);
 const previewResultKey = ref<string | null>(null);
 const previewLoading = ref(false);
+const previewProgressLabel = ref("");
 const previewError = ref<MigrationApiError | null>(null);
 let previewSeq = 0;
 
@@ -415,6 +589,8 @@ const previewValid = computed(
 
 function invalidatePreview() {
   previewSeq += 1;
+  cancelTaskQuietly(activePreviewTaskId);
+  activePreviewTaskId = null;
   previewResult.value = null;
   previewResultKey.value = null;
   previewError.value = null;
@@ -430,22 +606,54 @@ async function loadPreview() {
   }
   const key = previewKey.value;
   const requestId = ++previewSeq;
+  const isCurrent = () => requestId === previewSeq;
   previewLoading.value = true;
   previewError.value = null;
   submitError.value = null;
+  if (!supportsBatchedAnalysis) {
+    try {
+      const result = await storageMigratorApi.preview({
+        sourcePolicyName: sourcePolicyName.value,
+        targetPolicyName: targetPolicyName.value,
+        attachmentNames: [...acceptedNames.value],
+        options: { rewriteReferences: true },
+      });
+      if (!isCurrent()) return;
+      previewResult.value = result;
+      previewResultKey.value = key;
+    } catch (error) {
+      if (!isCurrent()) return;
+      previewResult.value = null;
+      previewResultKey.value = null;
+      previewError.value = normalizeApiError(error, "影响面预检失败");
+    } finally {
+      if (requestId === previewSeq) previewLoading.value = false;
+    }
+    return;
+  }
   try {
-    const result = await storageMigratorApi.preview({
-      sourcePolicyName: sourcePolicyName.value,
-      targetPolicyName: targetPolicyName.value,
-      attachmentNames: [...acceptedNames.value],
-      options: { rewriteReferences: true },
+    const selectionId = await createSelectionSnapshot(
+      [...acceptedNames.value],
+      isCurrent
+    );
+    if (!isCurrent()) return;
+    const task = await storageMigratorApi.createAnalysis({
+      type: "PREVIEW",
+      selectionId,
     });
-    if (requestId !== previewSeq) return;
+    activePreviewTaskId = task.id;
+    const finished = await waitForAnalysis(task.id, isCurrent, (current) => {
+      previewProgressLabel.value = `正在分批计算影响面 ${current.processed} / ${current.total}`;
+    });
+    if (!isCurrent()) return;
+    activePreviewTaskId = null;
+    const result = await loadCombinedPreview(finished);
+    if (!isCurrent()) return;
     previewResult.value = result;
     previewResultKey.value = key;
     previewError.value = null;
   } catch (error) {
-    if (requestId !== previewSeq) return;
+    if (!isCurrent()) return;
     previewResult.value = null;
     previewResultKey.value = null;
     previewError.value = normalizeApiError(error, "影响面预检失败");
@@ -612,6 +820,13 @@ onMounted(() => {
   void loadPolicies();
   void loadGroups();
 });
+
+onBeforeUnmount(() => {
+  precheckSeq += 1;
+  previewSeq += 1;
+  cancelTaskQuietly(activePrecheckTaskId);
+  cancelTaskQuietly(activePreviewTaskId);
+});
 </script>
 
 <template>
@@ -722,6 +937,7 @@ onMounted(() => {
           <WizardStepPrecheck
             v-else-if="step === 2"
             :loading="precheckLoading"
+            :loading-label="precheckProgressLabel || undefined"
             :error="precheckError"
             :result="precheckValid ? precheckResult : null"
             :accepted-names="acceptedNames"
@@ -733,6 +949,7 @@ onMounted(() => {
           <WizardStepPreview
             v-else
             :loading="previewLoading"
+            :loading-label="previewProgressLabel || undefined"
             :error="previewError"
             :result="previewValid ? previewResult : null"
             :submit-error="submitErrorView"

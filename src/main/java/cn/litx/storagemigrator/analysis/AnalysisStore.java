@@ -1,0 +1,515 @@
+package cn.litx.storagemigrator.analysis;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileSystemException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+/**
+ * File-backed storage for the batched precheck/preview workflow.
+ *
+ * <p>Only small metadata records are rewritten atomically. Attachment names,
+ * result pages and merged preview records are append-only or written once, so
+ * memory use does not depend on how many attachments a selection contains.
+ */
+@Component
+public class AnalysisStore {
+
+    private static final String TASK_FILE = "task.json";
+    private static final String SELECTION_FILE = "selection.json";
+
+    private final ObjectMapper mapper;
+    private final Path root;
+    private final Map<String, Object> locks = new ConcurrentHashMap<>();
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public AnalysisStore(@Value("${halo.work-dir:./data}") String workDir) {
+        this(cn.litx.storagemigrator.support.HaloJson.mapper(),
+            Path.of(workDir, "storage-migrator", "analyses"));
+    }
+
+    AnalysisStore(ObjectMapper mapper, Path root) {
+        this.mapper = mapper;
+        this.root = root;
+    }
+
+    // ------------------------------------------------------------- selections
+
+    public AnalysisModels.SelectionMeta createSelection(
+        AnalysisModels.SelectionMeta meta) {
+        synchronized (lock("selection:" + meta.getId())) {
+            writeJson(selectionFile(meta.getId()), meta);
+            return meta;
+        }
+    }
+
+    public AnalysisModels.SelectionMeta selection(String id) {
+        return readJson(selectionFile(id), AnalysisModels.SelectionMeta.class);
+    }
+
+    /**
+     * Appends one bounded request's names. Duplicates already in the snapshot
+     * are ignored, so a retried page cannot change the selection.
+     */
+    public AnalysisModels.SelectionMeta appendNames(String id, List<String> names) {
+        synchronized (lock("selection:" + id)) {
+            var meta = selection(id);
+            if (meta.isFinalized()) {
+                throw new IllegalStateException("Selection is finalized");
+            }
+            var buckets = new java.util.HashMap<Integer, Set<String>>();
+            var fresh = new ArrayList<String>();
+            var freshByBucket = new java.util.LinkedHashMap<Integer, List<String>>();
+            for (var name : names) {
+                if (name == null) {
+                    continue;
+                }
+                int bucket = bucketOf(name);
+                var known = buckets.computeIfAbsent(bucket,
+                    ignored -> loadSeenBucket(id, bucket));
+                if (known.add(name)) {
+                    fresh.add(name);
+                    freshByBucket.computeIfAbsent(bucket, ignored -> new ArrayList<>())
+                        .add(name);
+                }
+            }
+            if (!fresh.isEmpty()) {
+                var part = meta.getPartCount() + 1;
+                writeNames(partFile(id, part), fresh);
+                for (var entry : freshByBucket.entrySet()) {
+                    appendSeenBucket(id, entry.getKey(), entry.getValue());
+                }
+                meta.setPartCount(part);
+                meta.setTotal(meta.getTotal() + fresh.size());
+                writeJson(selectionFile(id), meta);
+            }
+            return meta;
+        }
+    }
+
+    public AnalysisModels.SelectionMeta finalizeSelection(String id, boolean allowEmpty) {
+        synchronized (lock("selection:" + id)) {
+            var meta = selection(id);
+            if (!allowEmpty && meta.getTotal() == 0) {
+                throw new IllegalStateException("Selection is empty");
+            }
+            meta.setFinalized(true);
+            writeJson(selectionFile(id), meta);
+            return meta;
+        }
+    }
+
+    public List<String> selectionBatch(String id, int part, int offset, int limit) {
+        var file = partFile(id, part);
+        if (!Files.isRegularFile(file)) {
+            return List.of();
+        }
+        var result = new ArrayList<String>(Math.min(Math.max(limit, 0), 256));
+        try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            int line = 0;
+            String raw;
+            while ((raw = reader.readLine()) != null && result.size() < limit) {
+                if (line++ < offset) {
+                    continue;
+                }
+                if (!raw.isBlank()) {
+                    result.add(mapper.readValue(raw, String.class));
+                }
+            }
+        } catch (IOException error) {
+            throw new IllegalStateException("Failed to read selection batch", error);
+        }
+        return result;
+    }
+
+    public int selectionPartSize(String id, int part) {
+        var file = partFile(id, part);
+        if (!Files.isRegularFile(file)) {
+            return 0;
+        }
+        try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            int count = 0;
+            while (reader.readLine() != null) {
+                count++;
+            }
+            return count;
+        } catch (IOException error) {
+            throw new IllegalStateException("Failed to count selection part", error);
+        }
+    }
+
+    public List<String> allSelectionNames(String id) {
+        var meta = selection(id);
+        var names = new ArrayList<String>(meta.getTotal());
+        for (int part = 1; part <= meta.getPartCount(); part++) {
+            names.addAll(selectionBatch(id, part, 0, Integer.MAX_VALUE));
+        }
+        return names;
+    }
+
+    /** Streams names part by part; the whole selection is never materialized. */
+    public void forEachSelectionName(String id, Consumer<String> consumer) {
+        var meta = selection(id);
+        for (int part = 1; part <= meta.getPartCount(); part++) {
+            for (var name : selectionBatch(id, part, 0, Integer.MAX_VALUE)) {
+                consumer.accept(name);
+            }
+        }
+    }
+
+    private Path partFile(String id, int part) {
+        return selectionDir(id).resolve("parts")
+            .resolve(String.format("p-%06d.jsonl", part));
+    }
+
+    private Set<String> loadSeenBucket(String id, int bucket) {
+        var file = seenBucket(id, bucket);
+        var names = new HashSet<String>();
+        if (!Files.isRegularFile(file)) {
+            return names;
+        }
+        try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String raw;
+            while ((raw = reader.readLine()) != null) {
+                if (!raw.isBlank()) {
+                    names.add(mapper.readValue(raw, String.class));
+                }
+            }
+        } catch (IOException error) {
+            throw new IllegalStateException("Failed to read selection index", error);
+        }
+        return names;
+    }
+
+    private void appendSeenBucket(String id, int bucket, List<String> names) {
+        var file = seenBucket(id, bucket);
+        try {
+            Files.createDirectories(file.getParent());
+            var text = new StringBuilder();
+            for (var name : names) {
+                text.append(mapper.writeValueAsString(name)).append('\n');
+            }
+            Files.writeString(file, text.toString(), StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException error) {
+            throw new IllegalStateException("Failed to update selection index", error);
+        }
+    }
+
+    private Path seenBucket(String id, int bucket) {
+        return selectionDir(id).resolve("seen")
+            .resolve(String.format("b-%03d.jsonl", bucket));
+    }
+
+    private static int bucketOf(String name) {
+        return (name.hashCode() & 0x7fffffff) % 256;
+    }
+
+    private void writeNames(Path file, List<String> names) {
+        try {
+            Files.createDirectories(file.getParent());
+            var text = new StringBuilder();
+            for (var name : names) {
+                text.append(mapper.writeValueAsString(name)).append('\n');
+            }
+            Files.writeString(file, text.toString(), StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        } catch (IOException error) {
+            throw new IllegalStateException("Failed to write selection part", error);
+        }
+    }
+
+    // ------------------------------------------------------------------ tasks
+
+    public AnalysisModels.TaskMeta createTask(AnalysisModels.TaskMeta meta) {
+        synchronized (lock("task:" + meta.getId())) {
+            writeJson(taskFile(meta.getId()), meta);
+            return meta;
+        }
+    }
+
+    public AnalysisModels.TaskMeta task(String id) {
+        return readJson(taskFile(id), AnalysisModels.TaskMeta.class);
+    }
+
+    public AnalysisModels.TaskMeta updateTask(String id,
+        UnaryOperator<AnalysisModels.TaskMeta> change) {
+        return mutateTask(id, meta -> {
+            change.apply(meta);
+            return meta;
+        });
+    }
+
+    /**
+     * Runs a state transition and any result-file writes under the same lock.
+     * The worker re-checks cancellation in this callback before committing.
+     */
+    public <T> T mutateTask(String id, java.util.function.Function<
+        AnalysisModels.TaskMeta, T> change) {
+        synchronized (lock("task:" + id)) {
+            var meta = task(id);
+            var result = change.apply(meta);
+            meta.setUpdatedAt(Instant.now().toString());
+            writeJson(taskFile(id), meta);
+            return result;
+        }
+    }
+
+    public List<AnalysisModels.TaskMeta> activeTasks() {
+        if (!Files.isDirectory(tasksDir())) {
+            return List.of();
+        }
+        var tasks = new ArrayList<AnalysisModels.TaskMeta>();
+        try (var stream = Files.list(tasksDir())) {
+            stream.filter(Files::isDirectory).forEach(dir -> {
+                var file = dir.resolve(TASK_FILE);
+                if (Files.isRegularFile(file)) {
+                    var task = readJson(file, AnalysisModels.TaskMeta.class);
+                    if (task.getStatus() == AnalysisModels.TaskStatus.PENDING
+                        || task.getStatus() == AnalysisModels.TaskStatus.RUNNING
+                        || task.getStatus() == AnalysisModels.TaskStatus.FINALIZING) {
+                        tasks.add(task);
+                    }
+                }
+            });
+        } catch (IOException error) {
+            throw new IllegalStateException("Failed to list analyses", error);
+        }
+        tasks.sort(java.util.Comparator.comparing(AnalysisModels.TaskMeta::getCreatedAt));
+        return tasks;
+    }
+
+    // ------------------------------------------------------- task result pages
+
+    public void writeResultPage(String taskId, int page, Object value) {
+        writeJson(resultPage(taskId, page), value);
+    }
+
+    public <T> T readResultPage(String taskId, int page, Class<T> type) {
+        return readJson(resultPage(taskId, page), type);
+    }
+
+    private Path resultPage(String taskId, int page) {
+        return taskDir(taskId).resolve(String.format("result-%06d.json", page));
+    }
+
+    public void writeFinal(String taskId, String name, Object value) {
+        writeJson(taskDir(taskId).resolve("final").resolve(name + ".json"), value);
+    }
+
+    public <T> T readFinal(String taskId, String name, Class<T> type) {
+        return readJson(taskDir(taskId).resolve("final").resolve(name + ".json"), type);
+    }
+
+    public void writeNamedPage(String taskId, String prefix, int page, Object value) {
+        writeJson(taskDir(taskId).resolve(prefix)
+            .resolve(String.format("page-%06d.json", page)), value);
+    }
+
+    public <T> T readNamedPage(String taskId, String prefix, int page, Class<T> type) {
+        return readJson(taskDir(taskId).resolve(prefix)
+            .resolve(String.format("page-%06d.json", page)), type);
+    }
+
+    // ----------------------------------------------- merged preview records
+
+    public void writeRecordPage(String taskId, int page, List<String> keys) {
+        writeJson(recordPage(taskId, page), new AnalysisModels.ResultFile<String>() {{
+            setItems(new ArrayList<>(keys));
+        }});
+    }
+
+    public List<String> readRecordPage(String taskId, int page) {
+        var file = recordPage(taskId, page);
+        if (!Files.isRegularFile(file)) {
+            return List.of();
+        }
+        try {
+            var parsed = mapper.readValue(Files.readAllBytes(file),
+                new TypeReference<AnalysisModels.ResultFile<String>>() {
+                });
+            return parsed.getItems() == null ? List.of() : parsed.getItems();
+        } catch (IOException error) {
+            throw new IllegalStateException("Failed to read record page", error);
+        }
+    }
+
+    public AnalysisModels.StoredRecord record(String taskId, String key) {
+        var file = recordFile(taskId, key);
+        return Files.isRegularFile(file)
+            ? readJson(file, AnalysisModels.StoredRecord.class) : null;
+    }
+
+    public void writeRecord(String taskId, String key,
+        AnalysisModels.StoredRecord record) {
+        writeJson(recordFile(taskId, key), record);
+    }
+
+    public List<String> recordKeys(String taskId) {
+        var dir = taskDir(taskId).resolve("records");
+        if (!Files.isDirectory(dir)) {
+            return List.of();
+        }
+        try (var stream = Files.list(dir)) {
+            return stream.map(path -> path.getFileName().toString())
+                .filter(name -> name.endsWith(".json"))
+                .map(name -> name.substring(0, name.length() - ".json".length()))
+                .sorted()
+                .toList();
+        } catch (IOException error) {
+            throw new IllegalStateException("Failed to list result records", error);
+        }
+    }
+
+    public void forEachRecord(String taskId, int pageCount,
+        Consumer<AnalysisModels.StoredRecord> consumer) {
+        for (int page = 0; page < pageCount; page++) {
+            for (var key : readRecordPage(taskId, page)) {
+                var record = record(taskId, key);
+                if (record != null) {
+                    consumer.accept(record);
+                }
+            }
+        }
+    }
+
+    public static String recordKey(AnalysisModels.StoredRecord record) {
+        var raw = value(record.getGroup()) + "\u0000" + value(record.getVersion())
+            + "\u0000" + value(record.getKind()) + "\u0000" + value(record.getName());
+        try {
+            var digest = MessageDigest.getInstance("SHA-256")
+                .digest(raw.getBytes(StandardCharsets.UTF_8));
+            var hex = new StringBuilder();
+            for (var b : digest) {
+                hex.append(String.format("%02x", b));
+            }
+            return hex.toString();
+        } catch (Exception error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    private Path recordPage(String taskId, int page) {
+        return taskDir(taskId).resolve("record-pages")
+            .resolve(String.format("page-%06d.json", page));
+    }
+
+    private Path recordFile(String taskId, String key) {
+        return taskDir(taskId).resolve("records").resolve(key + ".json");
+    }
+
+    // ------------------------------------------------------------------ paths
+
+    private Path selectionFile(String id) {
+        return selectionDir(id).resolve(SELECTION_FILE);
+    }
+
+    private Path selectionDir(String id) {
+        return root.resolve("selections").resolve(safe(id));
+    }
+
+    private Path taskFile(String id) {
+        return taskDir(id).resolve(TASK_FILE);
+    }
+
+    private Path taskDir(String id) {
+        return tasksDir().resolve(safe(id));
+    }
+
+    private Path tasksDir() {
+        return root.resolve("tasks");
+    }
+
+    private Object lock(String key) {
+        return locks.computeIfAbsent(key, ignored -> new Object());
+    }
+
+    // --------------------------------------------------------------- JSON I/O
+
+    private <T> T readJson(Path file, Class<T> type) {
+        try {
+            // NIO opens files with delete sharing on Windows, so a concurrent
+            // poll cannot block the worker's atomic replace of this file.
+            return mapper.readValue(Files.readAllBytes(file), type);
+        } catch (IOException error) {
+            throw new IllegalStateException("Failed to read " + file.getFileName(), error);
+        }
+    }
+
+    private void writeJson(Path file, Object value) {
+        Path tmp = null;
+        try {
+            Files.createDirectories(file.getParent());
+            tmp = file.resolveSibling(file.getFileName() + "." + UUID.randomUUID() + ".tmp");
+            mapper.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), value);
+            replaceWithRetry(tmp, file);
+            tmp = null;
+        } catch (IOException error) {
+            throw new IllegalStateException(
+                "Failed to write state file " + file.getFileName(), error);
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // Best-effort cleanup of an unfinished temporary file.
+                }
+            }
+        }
+    }
+
+    private static void replaceWithRetry(Path tmp, Path target) throws IOException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                try {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException ignored) {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+                return;
+            } catch (FileSystemException error) {
+                if (attempt >= 8) {
+                    throw error;
+                }
+                try {
+                    Thread.sleep(10L * attempt);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw error;
+                }
+            }
+        }
+    }
+
+    private static String safe(String id) {
+        if (id == null || !id.matches("[a-zA-Z0-9_-]+")) {
+            throw new IllegalArgumentException("Unsafe storage id");
+        }
+        return id;
+    }
+
+    private static String value(String value) {
+        return value == null ? "" : value;
+    }
+}

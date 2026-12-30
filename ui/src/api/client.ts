@@ -13,6 +13,7 @@ import type {
   ConfirmRequest,
   ForceAbortRequest,
   ForceFinalizeRequest,
+  HealthCheckProgress,
   HealthCheckResult,
   ItemDetail,
   JobCreateRequest,
@@ -38,6 +39,13 @@ import type {
   RollbackDispositionRequest,
   RollbackResolveRequest,
   RollbackWarningsResult,
+  AnalysisView,
+  SelectionView,
+  PrecheckPage,
+  PreviewRecordPage,
+  ImpactPage,
+  PreviewErrorPage,
+  PreviewFinal,
 } from "./types";
 
 /** Console API prefix of the storage-migrator plugin. */
@@ -80,6 +88,7 @@ export function generateApiClient(instance: AxiosInstance = axiosInstance) {
 
     attachmentReferenceStats(body: {
       attachmentNames: string[];
+      refresh?: boolean;
     }): Promise<Record<string, ReferenceStats>> {
       return unwrap(() =>
         api.getAttachmentReferenceStats({ attachmentReferenceStatsRequest: body })
@@ -92,6 +101,128 @@ export function generateApiClient(instance: AxiosInstance = axiosInstance) {
 
     getNetworkSpeed(): Promise<NetworkSpeedSnapshot> {
       return unwrap(() => api.getNetworkSpeed());
+    },
+
+    // --------------------------------------------------- batched analyses
+    createSelection(body: {
+      sourcePolicyName: string;
+      targetPolicyName: string;
+    }): Promise<SelectionView> {
+      return unwrap(() =>
+        instance.request({
+          method: "post",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/selections`,
+          data: body,
+        })
+      );
+    },
+
+    appendSelectionNames(name: string, names: string[]): Promise<SelectionView> {
+      return unwrap(() =>
+        instance.request({
+          method: "post",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/selections/${encodeURIComponent(name)}/names`,
+          data: { names },
+        })
+      );
+    },
+
+    finalizeSelection(name: string): Promise<SelectionView> {
+      return unwrap(() =>
+        instance.request({
+          method: "post",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/selections/${encodeURIComponent(name)}/finalize`,
+        })
+      );
+    },
+
+    createAnalysis(body: {
+      type: "PRECHECK" | "PREVIEW";
+      selectionId: string;
+    }): Promise<AnalysisView> {
+      return unwrap(() =>
+        instance.request({
+          method: "post",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/analyses`,
+          data: body,
+        })
+      );
+    },
+
+    getAnalysis(name: string): Promise<AnalysisView> {
+      return unwrap(() =>
+        instance.request({
+          method: "get",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/analyses/${encodeURIComponent(name)}`,
+        })
+      );
+    },
+
+    cancelAnalysis(name: string): Promise<AnalysisView> {
+      return unwrap(() =>
+        instance.request({
+          method: "post",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/analyses/${encodeURIComponent(name)}/cancel`,
+        })
+      );
+    },
+
+    retryAnalysis(name: string): Promise<AnalysisView> {
+      return unwrap(() =>
+        instance.request({
+          method: "post",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/analyses/${encodeURIComponent(name)}/retry`,
+        })
+      );
+    },
+
+    getPrecheckPage(name: string, page: number): Promise<PrecheckPage> {
+      return unwrap(() =>
+        instance.request({
+          method: "get",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/analyses/${encodeURIComponent(name)}/precheck`,
+          params: { page },
+        })
+      );
+    },
+
+    getPreviewRecordPage(name: string, page: number): Promise<PreviewRecordPage> {
+      return unwrap(() =>
+        instance.request({
+          method: "get",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/analyses/${encodeURIComponent(name)}/records`,
+          params: { page },
+        })
+      );
+    },
+
+    getImpactPage(name: string, page: number): Promise<ImpactPage> {
+      return unwrap(() =>
+        instance.request({
+          method: "get",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/analyses/${encodeURIComponent(name)}/impacts`,
+          params: { page },
+        })
+      );
+    },
+
+    getPreviewErrorPage(name: string, page: number): Promise<PreviewErrorPage> {
+      return unwrap(() =>
+        instance.request({
+          method: "get",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/analyses/${encodeURIComponent(name)}/errors`,
+          params: { page },
+        })
+      );
+    },
+
+    getPreviewSummary(name: string): Promise<PreviewFinal> {
+      return unwrap(() =>
+        instance.request({
+          method: "get",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/analyses/${encodeURIComponent(name)}/summary`,
+        })
+      );
     },
 
     // ------------------------------------------------------------ precheck
@@ -200,6 +331,17 @@ export function generateApiClient(instance: AxiosInstance = axiosInstance) {
 
     healthCheck(name: string): Promise<HealthCheckResult> {
       return unwrap(() => api.healthCheckJob({ name }));
+    },
+
+    healthCheckProgress(name: string): Promise<HealthCheckProgress> {
+      return unwrap(() =>
+        instance.request({
+          method: "get",
+          url: `${STORAGE_MIGRATOR_API_PREFIX}/jobs/${encodeURIComponent(
+            name
+          )}/health-check/progress`,
+        })
+      );
     },
 
     confirmJob(name: string, body: ConfirmRequest): Promise<JobDetail> {

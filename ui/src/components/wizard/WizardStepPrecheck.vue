@@ -16,6 +16,7 @@ const props = defineProps<{
   result: PrecheckResponse | null;
   acceptedNames: string[];
   selectedCount: number;
+  loadingLabel?: string;
 }>();
 
 const emit = defineEmits<{
@@ -132,7 +133,7 @@ function clearAccepted() {
 
 <template>
   <div class="flex flex-col gap-4">
-    <LoadingState v-if="loading" label="正在校验目标策略兼容性…" />
+    <LoadingState v-if="loading" :label="loadingLabel || '正在校验目标策略兼容性…'" />
 
     <ErrorState
       v-else-if="error"

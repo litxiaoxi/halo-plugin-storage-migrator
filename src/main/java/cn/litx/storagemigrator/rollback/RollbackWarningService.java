@@ -21,6 +21,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
@@ -38,6 +40,7 @@ import run.halo.app.extension.ReactiveExtensionClient;
 public class RollbackWarningService {
 
     static final String ACTION = "rollback-warnings";
+    private static final int ITEM_CONCURRENCY = 8;
     static final List<String> ROLLBACK_PHASES = List.of(
         JobPhase.RUNNING.name(), JobPhase.PAUSED.name(),
         JobPhase.PARTIALLY_FAILED.name(), JobPhase.REWRITING.name(),
@@ -64,6 +67,16 @@ public class RollbackWarningService {
 
     /** Evaluates all TRANSFERRED items; does not write any extension. */
     public Mono<RollbackEvaluation> evaluate(List<MigrationItem> items) {
+        return evaluate(items, null);
+    }
+
+    /**
+     * Same evaluation with an optional callback invoked after each transferred
+     * item is checked. Reads are bounded-parallel while result order stays
+     * stable.
+     */
+    public Mono<RollbackEvaluation> evaluate(List<MigrationItem> items,
+        Consumer<Integer> progress) {
         var now = Times.now();
         var transferred = new ArrayList<MigrationItem>();
         if (items != null) {
@@ -73,8 +86,15 @@ public class RollbackWarningService {
                 }
             }
         }
+        var done = new AtomicInteger();
         return Flux.fromIterable(transferred)
-            .concatMap(item -> checkItem(item, now))
+            .flatMapSequential(item -> checkItem(item, now)
+                .doOnNext(checked -> {
+                    int count = done.incrementAndGet();
+                    if (progress != null) {
+                        progress.accept(count);
+                    }
+                }), ITEM_CONCURRENCY)
             .collectList()
             .map(checked -> build(now, checked));
     }

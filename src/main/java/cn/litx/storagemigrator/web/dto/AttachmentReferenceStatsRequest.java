@@ -10,4 +10,7 @@ import lombok.Data;
 public class AttachmentReferenceStatsRequest {
 
     private List<String> attachmentNames;
+
+    /** Skips the result cache and rescans records for fresh statistics. */
+    private boolean refresh;
 }

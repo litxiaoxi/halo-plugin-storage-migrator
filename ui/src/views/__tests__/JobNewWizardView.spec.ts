@@ -160,6 +160,9 @@ describe("JobNewWizardView", () => {
 
     await wrapper.find("[data-testid='source-policy-select']").setValue("local-policy");
     await flushPromises();
+    await wrapper.find("[data-testid='attachment-checkbox-att-1']").setValue(true);
+    await wrapper.find("[data-testid='reference-stats']").trigger("click");
+    await flushPromises();
 
     expect(wrapper.text()).toContain("引用统计不可用");
     expect(wrapper.text()).not.toContain("引用 0 条记录");
@@ -183,6 +186,10 @@ describe("JobNewWizardView", () => {
     const { wrapper } = await mountWizard();
 
     await wrapper.find("[data-testid='source-policy-select']").setValue("local-policy");
+    await flushPromises();
+    await wrapper.find("[data-testid='attachment-checkbox-att-1']").setValue(true);
+    await wrapper.find("[data-testid='attachment-checkbox-att-2']").setValue(true);
+    await wrapper.find("[data-testid='reference-stats']").trigger("click");
     await flushPromises();
 
     expect(wrapper.text()).toContain("引用 1 条记录");
@@ -312,19 +319,19 @@ describe("JobNewWizardView", () => {
   });
 
   it("selects all attachments of the source policy across pages", async () => {
-    api.listAttachments
-      .mockResolvedValueOnce(attachmentsResult([attachment("att-1")], 3))
-      .mockResolvedValueOnce({
-        page: 0,
-        size: 0,
-        total: 3,
-        items: [attachment("att-1"), attachment("att-2"), attachment("att-3")],
-        first: true,
-        last: true,
-        hasNext: false,
-        hasPrevious: false,
-        totalPages: 1,
-      });
+    api.listAttachments.mockImplementation(async (params: { page: number }) => ({
+      page: params.page,
+      size: 200,
+      total: 3,
+      items: params.page === 1
+        ? [attachment("att-1"), attachment("att-2")]
+        : [attachment("att-3")],
+      first: params.page === 1,
+      last: params.page === 2,
+      hasNext: params.page === 1,
+      hasPrevious: params.page === 2,
+      totalPages: 2,
+    }));
     const { wrapper } = await mountWizard();
 
     await wrapper.find("[data-testid='source-policy-select']").setValue("local-policy");
@@ -339,11 +346,13 @@ describe("JobNewWizardView", () => {
       keyword: undefined,
       mediaType: undefined,
       groupName: undefined,
-      page: 0,
+      page: 2,
+      size: 200,
     });
     expect(wrapper.find("[data-testid='selected-count']").text()).toContain("3");
     expect(wrapper.find("[data-testid='selected-total-size']").text()).toContain("300 KB");
 
+    api.listAttachments.mockResolvedValue(attachmentsResult([attachment("att-1")], 2));
     await wrapper.find("[data-testid='attachment-keyword']").setValue("cover");
     await wrapper.find("form").trigger("submit");
     await flushPromises();

@@ -30,6 +30,9 @@ public class PrecheckService {
     public static final String SOURCE_UNREACHABLE = "SOURCE_UNREACHABLE";
     public static final String SOURCE_UNRESOLVED = "SOURCE_UNRESOLVED";
     public static final Duration SOURCE_PROBE_TIMEOUT = Duration.ofSeconds(8);
+    public static final Duration PRECHECK_TIMEOUT = Duration.ofSeconds(45);
+    /** Internal batch size. Larger selections are processed as multiple tasks. */
+    public static final int MAX_BATCH_SIZE = 25;
     private static final int PROBE_CONCURRENCY = 6;
 
     private final MigrationSelectionService selectionService;
@@ -40,6 +43,11 @@ public class PrecheckService {
     public Mono<PrecheckResponse> precheck(PrecheckRequest request) {
         if (request == null) {
             return Mono.error(MigrationException.requestInvalid("body", "required"));
+        }
+        if (request.getAttachmentNames() != null
+            && request.getAttachmentNames().size() > MAX_BATCH_SIZE) {
+            return Mono.error(MigrationException.requestInvalid("attachmentNames",
+                "must_be_a_batch_of_at_most_" + MAX_BATCH_SIZE));
         }
         return selectionService.resolve(
                 request.getSourcePolicyName(),
@@ -72,7 +80,8 @@ public class PrecheckService {
                             warnings,
                             new PrecheckSummary(compatible, incompatible));
                     });
-            });
+            })
+            .timeout(PRECHECK_TIMEOUT);
     }
 
     private PrecheckItem buildItem(Attachment attachment,

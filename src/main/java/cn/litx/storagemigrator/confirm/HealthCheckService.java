@@ -14,6 +14,7 @@ import cn.litx.storagemigrator.model.CleanupPreview;
 import cn.litx.storagemigrator.model.HealthCheckCode;
 import cn.litx.storagemigrator.model.HealthCheckIssue;
 import cn.litx.storagemigrator.model.HealthCheckResult;
+import cn.litx.storagemigrator.model.HealthCheckStage;
 import cn.litx.storagemigrator.model.HealthCheckWarning;
 import cn.litx.storagemigrator.model.HealthCheckWarningKind;
 import cn.litx.storagemigrator.model.JobPhase;
@@ -40,6 +41,8 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -99,6 +102,7 @@ public class HealthCheckService {
     private final SafeAttachmentHttpClient httpClient;
     private final ReferenceScanService referenceScanService;
     private final RollbackWarningService warningService;
+    private final HealthCheckProgressService progressService;
 
     /**
      * {@code POST /jobs/{name}/health-check}: only valid in
@@ -114,9 +118,17 @@ public class HealthCheckService {
                     return Mono.error(MigrationException.jobInvalidState(
                         phase == null ? null : phase.name(), ACTION, ALLOWED_PHASES));
                 }
+                var run = progressService.begin(jobName);
                 return extensionOps.listItems(jobName)
-                    .flatMap(items -> evaluateAndPersist(jobName, job, items));
+                    .flatMap(items -> evaluateAndPersist(jobName, job, items, run))
+                    .doOnError(run::fail);
             });
+    }
+
+    /** Latest in-memory progress of the health check for the job. */
+    public cn.litx.storagemigrator.web.dto.HealthCheckProgressView healthCheckProgress(
+        String jobName) {
+        return progressService.snapshot(jobName);
     }
 
     /**
@@ -125,19 +137,36 @@ public class HealthCheckService {
      */
     public Mono<HealthCheckResult> evaluateAndPersist(String jobName, MigrationJob job,
         List<MigrationItem> items) {
-        return evaluate(job, items).flatMap(evaluation ->
-            persistHealthCheck(jobName, evaluation.result())
-                .then(persistSourceChecks(jobName, items, evaluation.checksByItem()))
-                .thenReturn(evaluation.result()));
+        return evaluateAndPersist(jobName, job, items, progressService.begin(jobName));
+    }
+
+    private Mono<HealthCheckResult> evaluateAndPersist(String jobName, MigrationJob job,
+        List<MigrationItem> items, HealthCheckProgressService.Run run) {
+        return Mono.defer(() -> evaluate(job, items, run))
+            .flatMap(evaluation -> persistHealthCheck(jobName, evaluation.result())
+                .then(Mono.defer(() -> persistSourceChecks(jobName, items,
+                    evaluation.checksByItem(), run)))
+                .thenReturn(evaluation.result()))
+            .doOnSuccess(result -> run.complete())
+            .doOnError(run::fail);
     }
 
     /** Pure evaluation: reads attachments and scans records, writes nothing. */
     public Mono<Evaluation> evaluate(MigrationJob job, List<MigrationItem> items) {
+        return evaluate(job, items, HealthCheckProgressService.Run.detached());
+    }
+
+    private Mono<Evaluation> evaluate(MigrationJob job, List<MigrationItem> items,
+        HealthCheckProgressService.Run run) {
         var now = Times.now();
         var transferred = transferredItems(items);
         var urlsByItem = oldUrlsByItem(transferred);
+        run.startStage(HealthCheckStage.CHECKING_NEW_ATTACHMENTS, transferred.size());
+        var attachmentsChecked = new AtomicInteger();
         return Flux.fromIterable(transferred)
-            .flatMapSequential(item -> checkNewAttachment(job, item), ITEM_CONCURRENCY)
+            .flatMapSequential(item -> checkNewAttachment(job, item)
+                .doOnNext(check -> run.progress(attachmentsChecked.incrementAndGet())),
+                ITEM_CONCURRENCY)
             .collectList()
             .flatMap(itemChecks -> {
                 var failures = new ArrayList<HealthCheckIssue>();
@@ -150,16 +179,23 @@ public class HealthCheckService {
                         unverifiable.add(check.unverifiable());
                     }
                 }
+                run.startStage(HealthCheckStage.SCANNING_REFERENCES, 0);
                 return referenceScanService.scanByName(urlsByItem)
                     .flatMap(scan -> {
                         var allFailures = new ArrayList<>(failures);
                         for (var error : scan.errors()) {
                             allFailures.add(scanFailure(error));
                         }
-                        return warningService.evaluate(items)
-                            .flatMap(oldEvaluation -> buildCleanupPreview(job, transferred, scan)
-                                .map(preview -> buildEvaluation(now, job, allFailures,
-                                    unverifiable, scan, oldEvaluation, preview)));
+                        run.startStage(HealthCheckStage.CHECKING_OLD_ATTACHMENTS,
+                            transferred.size());
+                        return warningService.evaluate(items, run::progress)
+                            .flatMap(oldEvaluation -> {
+                                run.startStage(HealthCheckStage.BUILDING_CLEANUP_PREVIEW,
+                                    transferred.size());
+                                return buildCleanupPreview(job, transferred, scan, run)
+                                    .map(preview -> buildEvaluation(now, job, allFailures,
+                                        unverifiable, scan, oldEvaluation, preview));
+                            });
                     });
             });
     }
@@ -358,18 +394,22 @@ public class HealthCheckService {
     // ------------------------------------------------------------------ cleanup preview
 
     private Mono<CleanupPreview> buildCleanupPreview(MigrationJob job,
-        List<MigrationItem> transferred, ReferenceScanService.ScanResult scan) {
+        List<MigrationItem> transferred, ReferenceScanService.ScanResult scan,
+        HealthCheckProgressService.Run run) {
         boolean rewrite = JobStatusCalculator.rewriteReferences(job);
         var toDelete = new ArrayList<String>();
         var retainReferenced = new ArrayList<String>();
         var retainShared = new ArrayList<String>();
         var policyMissing = new ArrayList<String>();
-        var policyCache = new LinkedHashMap<String, Boolean>();
+        var policyCache = new ConcurrentHashMap<String, Boolean>();
         var sharedCache = cleanupService.newSharedObjectCache();
         boolean scanErrors = scan.hasErrors();
+        var classified = new AtomicInteger();
         return Flux.fromIterable(transferred)
-            .concatMap(item -> classifyCleanup(job, item, rewrite, scan.matchedOwners(),
-                scanErrors, policyCache, sharedCache))
+            .flatMapSequential(item -> classifyCleanup(job, item, rewrite,
+                scan.matchedOwners(), scanErrors, policyCache, sharedCache)
+                .doOnNext(classification -> run.progress(classified.incrementAndGet())),
+                ITEM_CONCURRENCY)
             .collectList()
             .map(classes -> {
                 for (var classification : classes) {
@@ -435,7 +475,7 @@ public class HealthCheckService {
         }
         return cleanupService.targetPolicyAvailable(policyName)
             .map(available -> {
-                cache.put(policyName, available);
+                cache.putIfAbsent(policyName, available);
                 return available;
             });
     }
@@ -453,16 +493,21 @@ public class HealthCheckService {
     }
 
     private Mono<Void> persistSourceChecks(String jobName, List<MigrationItem> items,
-        Map<String, SourceCheck> checksByItem) {
+        Map<String, SourceCheck> checksByItem, HealthCheckProgressService.Run run) {
+        int total = transferredCount(items);
+        run.startStage(HealthCheckStage.SAVING_RESULTS, total);
         if (checksByItem == null || checksByItem.isEmpty()) {
+            run.progress(total);
             return Mono.empty();
         }
+        var done = new AtomicInteger();
         return Flux.fromIterable(items)
             .filter(item -> JobStatusCalculator.stateOf(item) == UploadState.TRANSFERRED)
             .flatMap(item -> {
                 var name = itemName(item);
                 var check = checksByItem.get(name);
                 if (Texts.isBlank(name) || check == null) {
+                    run.progress(done.incrementAndGet());
                     return Mono.empty();
                 }
                 return extensionOps.update(MigrationItem.class, name, current -> {
@@ -476,6 +521,7 @@ public class HealthCheckService {
                             jobName, name, ErrorClassification.safeReason(error));
                         return Mono.empty();
                     })
+                    .doFinally(signal -> run.progress(done.incrementAndGet()))
                     .then();
             }, ITEM_CONCURRENCY)
             .then();
@@ -493,6 +539,19 @@ public class HealthCheckService {
             }
         }
         return transferred;
+    }
+
+    private static int transferredCount(List<MigrationItem> items) {
+        if (items == null) {
+            return 0;
+        }
+        int count = 0;
+        for (var item : items) {
+            if (JobStatusCalculator.stateOf(item) == UploadState.TRANSFERRED) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private static Map<String, List<String>> oldUrlsByItem(List<MigrationItem> transferred) {

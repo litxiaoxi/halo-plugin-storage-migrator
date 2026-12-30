@@ -304,7 +304,8 @@ class JobQueryServiceTest {
         when(lockService.findLock()).thenReturn(Mono.just(Optional.of(lock("job-1",
             LockPurpose.MIGRATION))));
         when(client.fetch(MigrationJob.class, "job-1")).thenReturn(Mono.just(lockedJob));
-        lockedJob.ensureStatus().setAttachmentCount(1);
+        when(extensionOps.listItems("job-1")).thenReturn(Mono.just(List.of(
+            item("job-1-i000001", "old-1", UploadState.PENDING))));
         var active = service.activeJob().block();
         assertThat(active.isActive()).isTrue();
         assertThat(active.getLock().getActiveJobName()).isEqualTo("job-1");
@@ -385,8 +386,10 @@ class JobQueryServiceTest {
     @Test
     void detailWithoutListsFallsBackToFullPathForLegacyStatus() {
         var job = job("job-1", JobPhase.RUNNING, Instant.parse("2026-01-01T00:00:00Z"));
-        job.ensureStatus().setAttachmentCount(1);
         when(client.fetch(MigrationJob.class, "job-1")).thenReturn(Mono.just(job));
+        when(extensionOps.listItems("job-1")).thenReturn(Mono.just(List.of(
+            item("item-a", "old-1", UploadState.PENDING))));
+        when(extensionOps.listRewriteItems("job-1")).thenReturn(Mono.just(List.of()));
 
         var detail = service.detail("job-1", false).block();
 
@@ -394,7 +397,7 @@ class JobQueryServiceTest {
         assertThat(detail.getAttachmentCount()).isEqualTo(1);
         assertThat(detail.getItems()).isEmpty();
         assertThat(detail.getRewriteItems()).isEmpty();
-        verify(extensionOps, never()).listItems("job-1");
+        verify(extensionOps).listItems("job-1");
         verify(urlService, never()).listAllAttachments();
     }
 
@@ -424,15 +427,19 @@ class JobQueryServiceTest {
         status.setRollbackConflictCount(0);
         status.setExcludedRewriteCount(0);
         status.setOldAttachmentCleanupSummary(Map.of("DELETED", 1));
-        status.setTargetCleanupSummary(Map.of("RETAINED_REFERENCED", 1));
+        status.setTargetCleanupSummary(Map.of("CLEANED", 1));
         when(client.fetch(MigrationJob.class, "job-1")).thenReturn(Mono.just(job));
+        var retained = item("item-a", "old-1", UploadState.TRANSFERRED);
+        retained.getStatus().setTargetCleanupState(TargetCleanupState.RETAINED_REFERENCED);
+        when(extensionOps.listItems("job-1")).thenReturn(Mono.just(List.of(retained)));
+        when(extensionOps.listRewriteItems("job-1")).thenReturn(Mono.just(List.of()));
 
         var detail = service.detail("job-1", false).block();
 
         assertThat(detail).isNotNull();
         assertThat(detail.isHasRetainedReferenced()).isTrue();
         assertThat(detail.getTargetCleanupSummary()).containsEntry("RETAINED_REFERENCED", 1);
-        verify(extensionOps, never()).listItems("job-1");
+        verify(extensionOps).listItems("job-1");
     }
 
     @Test
@@ -441,18 +448,20 @@ class JobQueryServiceTest {
         var job = job("job-1", JobPhase.PARTIALLY_FAILED, created);
         job.ensureSpec().setAttachmentNames(List.of("old-3", "old-2", "old-1"));
         when(client.fetch(MigrationJob.class, "job-1")).thenReturn(Mono.just(job));
+        when(extensionOps.firstItemName("job-1"))
+            .thenReturn(Mono.just(java.util.Optional.of("job-1-i000003")));
         when(extensionOps.pageItems("job-1", "FAILED", 0, 1))
             .thenReturn(Mono.just(new run.halo.app.extension.ListResult<>(1, 1, 2,
-                List.of(item("item-3", "old-3", UploadState.FAILED)))));
+                List.of(item("job-1-i000003", "old-3", UploadState.FAILED)))));
         when(extensionOps.pageItems("job-1", null, 0, 20))
             .thenReturn(Mono.just(new run.halo.app.extension.ListResult<>(1, 20, 3,
-                List.of(item("item-3", "old-3", UploadState.FAILED),
-                    item("item-2", "old-2", UploadState.FAILED),
-                    item("item-1", "old-1", UploadState.TRANSFERRED)))));
+                List.of(item("job-1-i000003", "old-3", UploadState.FAILED),
+                    item("job-1-i000002", "old-2", UploadState.FAILED),
+                    item("job-1-i000001", "old-1", UploadState.TRANSFERRED)))));
         when(extensionOps.listItems("job-1")).thenReturn(Mono.just(List.of(
-            item("item-1", "old-1", UploadState.TRANSFERRED),
-            item("item-2", "old-2", UploadState.FAILED),
-            item("item-3", "old-3", UploadState.FAILED))));
+            item("job-1-i000001", "old-1", UploadState.TRANSFERRED),
+            item("job-1-i000002", "old-2", UploadState.FAILED),
+            item("job-1-i000003", "old-3", UploadState.FAILED))));
 
         var firstFailed = service.listItems("job-1", "FAILED", new PageParams(1, 1)).block();
         assertThat(firstFailed).isNotNull();
@@ -460,16 +469,20 @@ class JobQueryServiceTest {
         assertThat(firstFailed.getPage()).isEqualTo(1);
         assertThat(firstFailed.getSize()).isEqualTo(1);
         assertThat(firstFailed.getItems()).extracting(i -> i.getName())
-            .containsExactly("item-3");
+            .containsExactly("job-1-i000003");
         assertThat(firstFailed.hasNext()).isTrue();
 
         var allTransferred = service.listItems("job-1", null, new PageParams(1, 20)).block();
         assertThat(allTransferred.getTotal()).isEqualTo(3);
         assertThat(allTransferred.getItems()).extracting(i -> i.getName())
-            .containsExactly("item-3", "item-2", "item-1");
+            .containsExactly("job-1-i000003", "job-1-i000002", "job-1-i000001");
 
         var unpaged = service.listItems("job-1", null, new PageParams(0, 0)).block();
         assertThat(unpaged.getItems()).hasSize(3);
+
+        var unpagedFailed = service.listItems("job-1", "FAILED", new PageParams(0, 0)).block();
+        assertThat(unpagedFailed.getItems()).extracting(i -> i.getName())
+            .containsExactly("job-1-i000003", "job-1-i000002");
 
         assertThatThrownBy(() -> service.listItems("job-1", "bogus",
             new PageParams(1, 20)).block())
@@ -486,6 +499,33 @@ class JobQueryServiceTest {
             .isInstanceOf(MigrationException.class)
             .satisfies(error -> assertThat(((MigrationException) error).code())
                 .isEqualTo("migration.job.notFound"));
+    }
+
+    @Test
+    void pagedItemsFallBackToSelectionOrderForLegacyItemNames() {
+        var job = job("job-1", JobPhase.PARTIALLY_FAILED,
+            Instant.parse("2026-01-01T00:00:00Z"));
+        job.ensureSpec().setAttachmentNames(List.of("old-3", "old-2", "old-1"));
+        when(client.fetch(MigrationJob.class, "job-1")).thenReturn(Mono.just(job));
+        when(extensionOps.firstItemName("job-1"))
+            .thenReturn(Mono.just(java.util.Optional.of("item-ab12")));
+        when(extensionOps.listItems("job-1")).thenReturn(Mono.just(List.of(
+            item("item-1", "old-1", UploadState.FAILED),
+            item("item-2", "old-2", UploadState.FAILED),
+            item("item-3", "old-3", UploadState.FAILED))));
+
+        var page1 = service.listItems("job-1", "FAILED", new PageParams(1, 2)).block();
+        assertThat(page1).isNotNull();
+        assertThat(page1.getTotal()).isEqualTo(3);
+        assertThat(page1.getItems()).extracting(i -> i.getAttachmentName())
+            .containsExactly("old-3", "old-2");
+        assertThat(page1.hasNext()).isTrue();
+
+        var page2 = service.listItems("job-1", "FAILED", new PageParams(2, 2)).block();
+        assertThat(page2.getItems()).extracting(i -> i.getAttachmentName())
+            .containsExactly("old-1");
+        verify(extensionOps, never()).pageItems(any(), any(), org.mockito.ArgumentMatchers.anyInt(),
+            org.mockito.ArgumentMatchers.anyInt());
     }
 
     @Test

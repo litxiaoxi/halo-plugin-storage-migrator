@@ -1,7 +1,12 @@
 <script setup lang="ts">
 import { VButton, VModal, VTag, VPagination } from "@halo-dev/components";
 import { computed, ref, watch } from "vue";
-import type { HealthCheckResult, JobDetail, OldAttachmentDisposition } from "@/api/types";
+import type {
+  HealthCheckProgress,
+  HealthCheckResult,
+  JobDetail,
+  OldAttachmentDisposition,
+} from "@/api/types";
 import { formatDateTime, formatModelRef } from "@/utils/format";
 import { useClientPagination } from "@/utils/pagination";
 
@@ -10,11 +15,13 @@ const props = withDefaults(
     visible: boolean;
     job: JobDetail;
     result: HealthCheckResult | null;
+    progress?: HealthCheckProgress | null;
     checking?: boolean;
     confirming?: boolean;
     error?: string | null;
   }>(),
   {
+    progress: null,
     checking: false,
     confirming: false,
     error: null,
@@ -211,6 +218,41 @@ const scanScopeMessage = computed(() => {
 
 const hasFailures = computed(() => failures.value.length > 0);
 
+const activeProgress = computed<HealthCheckProgress | null>(() =>
+  props.checking || props.confirming ? props.progress ?? null : null
+);
+
+const progressRunning = computed(() => !!activeProgress.value?.running);
+
+const progressTitle = computed(() =>
+  props.confirming ? "正在重新校验并确认，请稍候…" : "正在执行健康校验，请稍候…"
+);
+
+const progressStageLabel = computed(() =>
+  progressRunning.value ? activeProgress.value?.stageLabel || "" : ""
+);
+
+const progressPercent = computed<number | null>(() => {
+  const progress = activeProgress.value;
+  if (!progressRunning.value || !progress) return null;
+  if (typeof progress.percent === "number" && Number.isFinite(progress.percent)) {
+    return Math.max(0, Math.min(100, Math.round(progress.percent * 10) / 10));
+  }
+  if (progress.total > 0) {
+    return Math.max(
+      0,
+      Math.min(100, Math.round((progress.processed * 1000) / progress.total) / 10)
+    );
+  }
+  return null;
+});
+
+const progressCounts = computed(() => {
+  const progress = activeProgress.value;
+  if (!progressRunning.value || !progress || progress.total <= 0) return "";
+  return `${progress.processed} / ${progress.total}`;
+});
+
 const needUnverifiableAck = computed(() => unverifiable.value.length > 0);
 
 const needOldLinksBreakAck = computed(
@@ -270,9 +312,44 @@ function submit() {
         </span>
       </div>
 
-      <div v-if="checking" class="sm-notice" role="status" data-testid="confirm-checking">
+      <div
+        v-if="checking || confirming"
+        class="sm-notice"
+        role="status"
+        data-testid="confirm-checking"
+      >
         <span class="sm-notice-dot" aria-hidden="true"></span>
-        <span>正在执行健康校验，请稍候…</span>
+        <div class="flex min-w-0 flex-1 flex-col gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-medium text-foreground">{{ progressTitle }}</span>
+            <span
+              v-if="progressCounts"
+              class="sm-chip"
+              data-testid="confirm-progress-count"
+            >
+              {{ progressCounts }}
+            </span>
+          </div>
+          <template v-if="progressStageLabel">
+            <span data-testid="confirm-progress-stage">{{ progressStageLabel }}</span>
+            <div
+              class="sm-progress-track sm-progress-mini"
+              role="progressbar"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              :aria-valuenow="progressPercent ?? undefined"
+              data-testid="confirm-progress-bar"
+            >
+              <div
+                v-if="progressPercent !== null"
+                class="sm-progress-fill"
+                :style="{ width: `${progressPercent}%` }"
+              />
+              <div v-else class="sm-progress-fill sm-progress-fill--indeterminate" />
+            </div>
+          </template>
+          <span v-else class="sm-panel-desc">请稍候，校验完成后会在此显示结果。</span>
+        </div>
       </div>
 
       <template v-if="result">
