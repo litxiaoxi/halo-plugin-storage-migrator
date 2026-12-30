@@ -197,6 +197,50 @@ class AttachmentCleanupServiceTest {
     }
 
     @Test
+    void uncheckedCleanupAlsoRetainsSharedStorageObject() {
+        var target = attachmentWithLocation("new-1", "upload/same.txt");
+        var other = attachmentWithLocation("other-1", "upload/same.txt");
+        when(client.fetch(Attachment.class, "new-1")).thenReturn(Mono.just(target));
+        stubPolicyAvailable();
+        when(client.listAll(eq(Attachment.class), any(ListOptions.class), any(Sort.class)))
+            .thenReturn(Flux.just(target, other));
+
+        var result = service.cleanupNewAttachment("target", "new-1").block();
+
+        assertThat(result.state()).isEqualTo(TargetCleanupState.RETAINED_SHARED_OBJECT);
+        verify(client, never()).delete(any());
+        verify(attachmentService, never()).delete(any());
+    }
+
+    @Test
+    void cleanupRetainsAttachmentWhenSharedIndexLoadFails() {
+        var target = attachmentWithLocation("new-1", "upload/a.txt");
+        when(client.fetch(Attachment.class, "new-1")).thenReturn(Mono.just(target));
+        stubPolicyAvailable();
+        when(client.listAll(eq(Attachment.class), any(ListOptions.class), any(Sort.class)))
+            .thenReturn(Flux.error(new IllegalStateException("index load failed")));
+        var cache = service.newSharedObjectCache();
+
+        var result = service.cleanupNewAttachmentChecked("target", "new-1", cache).block();
+
+        assertThat(result.state()).isEqualTo(TargetCleanupState.FAILED);
+        assertThat(result.error()).isEqualTo(AttachmentCleanupService.SHARED_OBJECT_CHECK_FAILED);
+        verify(client, never()).delete(any());
+        verify(attachmentService, never()).delete(any());
+
+        var second = attachmentWithLocation("new-2", "upload/b.txt");
+        when(client.fetch(Attachment.class, "new-2")).thenReturn(Mono.just(second));
+        var secondResult = service.cleanupNewAttachmentChecked("target", "new-2", cache).block();
+
+        assertThat(secondResult.state()).isEqualTo(TargetCleanupState.FAILED);
+        assertThat(secondResult.error())
+            .isEqualTo(AttachmentCleanupService.SHARED_OBJECT_CHECK_FAILED);
+        verify(client, never()).delete(any());
+        verify(client, times(1)).listAll(eq(Attachment.class), any(ListOptions.class),
+            any(Sort.class));
+    }
+
+    @Test
     void checkedCleanupDeletesWhenNoOtherAttachmentSharesObject() {
         var target = attachmentWithLocation("new-1", "upload/a.txt");
         var other = attachmentWithLocation("other-1", "upload/b.txt");
@@ -265,6 +309,23 @@ class AttachmentCleanupServiceTest {
         assertThat(result.state()).isEqualTo(
             cn.litx.storagemigrator.model.OldAttachmentCleanupState.RETAINED_SHARED_OBJECT);
         verify(client, never()).delete(any());
+    }
+
+    @Test
+    void oldCleanupRetainsWhenSharedIndexLoadFails() {
+        var old = attachmentWithLocation("new-1", "upload/a.txt");
+        when(client.fetch(Attachment.class, "new-1")).thenReturn(Mono.just(old));
+        stubPolicyAvailable();
+        when(client.listAll(eq(Attachment.class), any(ListOptions.class), any(Sort.class)))
+            .thenReturn(Flux.error(new IllegalStateException("index load failed")));
+
+        var result = service.cleanupOldAttachmentChecked("target", "new-1").block();
+
+        assertThat(result.state()).isEqualTo(
+            cn.litx.storagemigrator.model.OldAttachmentCleanupState.CLEANUP_FAILED);
+        assertThat(result.error()).isEqualTo(AttachmentCleanupService.SHARED_OBJECT_CHECK_FAILED);
+        verify(client, never()).delete(any());
+        verify(attachmentService, never()).delete(any());
     }
 
     @Test

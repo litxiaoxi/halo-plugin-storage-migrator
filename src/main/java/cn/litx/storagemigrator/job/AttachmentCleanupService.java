@@ -49,6 +49,7 @@ public class AttachmentCleanupService {
     public static final Duration POLL_INTERVAL = Duration.ofMillis(500);
     public static final String TARGET_POLICY_MISSING = "TARGET_POLICY_MISSING";
     public static final String OLD_POLICY_MISSING = "OLD_POLICY_MISSING";
+    public static final String SHARED_OBJECT_CHECK_FAILED = "shared_object_check_failed";
     public static final String DELETE_TIMEOUT = "delete_timeout";
 
     private final ReactiveExtensionClient client;
@@ -73,27 +74,24 @@ public class AttachmentCleanupService {
 
     /**
      * Cleans up a new attachment record idempotently. Record absence at any
-     * point is normalized to {@code CLEANED}.
+     * point is normalized to {@code CLEANED}. Always performs the shared
+     * storage object check first so no deletion path can skip it; when the
+     * shared status cannot be confirmed the attachment is retained and
+     * reported as {@code FAILED} with
+     * {@code SHARED_OBJECT_CHECK_FAILED}.
      */
     public Mono<CleanupResult> cleanupNewAttachment(String targetPolicyName,
         String newAttachmentName) {
-        if (Texts.isBlank(newAttachmentName)) {
-            return Mono.just(new CleanupResult(TargetCleanupState.NONE, null));
-        }
-        return fetchOptional(newAttachmentName)
-            .flatMap(existing -> {
-                if (existing.isEmpty()) {
-                    return Mono.just(cleaned());
-                }
-                return cleanupExisting(targetPolicyName, existing.get(), TARGET_POLICY_MISSING);
-            });
+        return cleanupNewAttachmentChecked(targetPolicyName, newAttachmentName);
     }
 
     /**
-     * Cleans a new attachment like {@link #cleanupNewAttachment} but first
-     * checks whether another attachment of the same policy and template points
+     * Cleans a new attachment like {@link #cleanupNewAttachment} after first
+     * checking whether another attachment of the same policy and template points
      * at the same storage object (implementation §6.4). A shared object is
-     * retained and reported as {@code RETAINED_SHARED_OBJECT}.
+     * retained and reported as {@code RETAINED_SHARED_OBJECT}. When the shared
+     * status cannot be confirmed the attachment is retained and reported as
+     * {@code FAILED} with {@code SHARED_OBJECT_CHECK_FAILED}.
      */
     public Mono<CleanupResult> cleanupNewAttachmentChecked(String targetPolicyName,
         String newAttachmentName) {
@@ -116,9 +114,13 @@ public class AttachmentCleanupService {
                     return Mono.just(cleaned());
                 }
                 var attachment = existing.get();
-                return sharedStorageObject(targetPolicyName, attachment, sharedCache)
-                    .flatMap(shared -> {
-                        if (shared) {
+                return checkSharedStorageObject(targetPolicyName, attachment, sharedCache)
+                    .flatMap(decision -> {
+                        if (decision == SharedCheck.UNKNOWN) {
+                            return Mono.just(new CleanupResult(
+                                TargetCleanupState.FAILED, SHARED_OBJECT_CHECK_FAILED));
+                        }
+                        if (decision == SharedCheck.SHARED) {
                             return Mono.just(new CleanupResult(
                                 TargetCleanupState.RETAINED_SHARED_OBJECT, null));
                         }
@@ -159,9 +161,14 @@ public class AttachmentCleanupService {
                         OldAttachmentCleanupState.DELETED, null));
                 }
                 var attachment = existing.get();
-                return sharedStorageObject(sourcePolicyName, attachment, sharedCache)
-                    .flatMap(shared -> {
-                        if (shared) {
+                return checkSharedStorageObject(sourcePolicyName, attachment, sharedCache)
+                    .flatMap(decision -> {
+                        if (decision == SharedCheck.UNKNOWN) {
+                            return Mono.just(new OldCleanupResult(
+                                OldAttachmentCleanupState.CLEANUP_FAILED,
+                                SHARED_OBJECT_CHECK_FAILED));
+                        }
+                        if (decision == SharedCheck.SHARED) {
                             return Mono.just(new OldCleanupResult(
                                 OldAttachmentCleanupState.RETAINED_SHARED_OBJECT, null));
                         }
@@ -245,6 +252,24 @@ public class AttachmentCleanupService {
         return new SharedObjectCache();
     }
 
+    /**
+     * Evaluates the shared storage object check, mapping load/listing failures
+     * to {@link SharedCheck#UNKNOWN}. Failures are never collapsed into an
+     * empty index because callers must retain the attachment when sharing
+     * cannot be ruled out.
+     */
+    private Mono<SharedCheck> checkSharedStorageObject(String policyName, Attachment attachment,
+        SharedObjectCache sharedCache) {
+        return sharedStorageObject(policyName, attachment, sharedCache)
+            .map(shared -> shared ? SharedCheck.SHARED : SharedCheck.NOT_SHARED)
+            .onErrorResume(error -> {
+                log.warn("Shared storage object check failed for attachment {} on policy {}: {}",
+                    AttachmentAccessor.nameOf(attachment), policyName,
+                    ErrorClassification.safeReason(error));
+                return Mono.just(SharedCheck.UNKNOWN);
+            });
+    }
+
     private Mono<SharedObjectIndex> loadSharedObjectIndex(String policyName) {
         return client.fetch(Policy.class, policyName)
             .map(policy -> policy.getSpec() == null
@@ -267,12 +292,6 @@ public class AttachmentCleanupService {
                     .collectList()
                     .map(attachments -> SharedObjectIndex.build(policyName, templateName,
                         attachments));
-            })
-            .defaultIfEmpty(SharedObjectIndex.empty())
-            .onErrorResume(error -> {
-                log.warn("Shared storage object index load failed for policy {}: {}",
-                    policyName, ErrorClassification.safeReason(error));
-                return Mono.just(SharedObjectIndex.empty());
             });
     }
 
@@ -289,14 +308,19 @@ public class AttachmentCleanupService {
 
         Mono<Boolean> isShared(String policyName, Attachment attachment) {
             return index(policyName)
-                .map(index -> index.isShared(policyName, attachment))
-                .defaultIfEmpty(false);
+                .map(index -> index.isShared(policyName, attachment));
         }
 
         private Mono<SharedObjectIndex> index(String policyName) {
             return indices.computeIfAbsent(policyName,
                 key -> loadSharedObjectIndex(key).cache());
         }
+    }
+
+    private enum SharedCheck {
+        SHARED,
+        NOT_SHARED,
+        UNKNOWN
     }
 
     /** Indexed location signatures of all attachments of one policy. */

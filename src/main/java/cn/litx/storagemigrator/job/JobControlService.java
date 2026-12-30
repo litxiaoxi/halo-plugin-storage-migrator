@@ -221,7 +221,7 @@ public class JobControlService {
             Texts.isBlank(newAttachmentName)
                 ? Mono.just(new AttachmentCleanupService.CleanupResult(
                     TargetCleanupState.CLEANED, null))
-                : cleanupService.cleanupNewAttachment(targetPolicy, newAttachmentName);
+                : cleanupService.cleanupNewAttachmentChecked(targetPolicy, newAttachmentName);
         return cleanupMono.flatMap(result -> {
             boolean cleaned = result.state() == TargetCleanupState.CLEANED
                 || result.state() == TargetCleanupState.NONE;
@@ -341,7 +341,7 @@ public class JobControlService {
             Texts.isBlank(newAttachmentName)
                 ? Mono.just(new AttachmentCleanupService.CleanupResult(
                     TargetCleanupState.NONE, null))
-                : cleanupService.cleanupNewAttachment(targetPolicy, newAttachmentName)
+                : cleanupService.cleanupNewAttachmentChecked(targetPolicy, newAttachmentName)
                     .onErrorResume(error -> {
                         log.warn("Best-effort residual cleanup failed for job {} item {}: {}",
                             jobName, name, ErrorClassification.safeReason(error));

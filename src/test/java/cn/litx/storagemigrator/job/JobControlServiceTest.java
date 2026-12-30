@@ -98,7 +98,7 @@ class JobControlServiceTest {
         when(jobQueryService.refreshDerivedStatus("job-1")).thenReturn(Mono.empty());
         when(lockService.releaseBestEffort(anyString(), any(LockPurpose.class)))
             .thenReturn(Mono.empty());
-        when(cleanupService.cleanupNewAttachment(any(), any()))
+        when(cleanupService.cleanupNewAttachmentChecked(any(), any()))
             .thenReturn(Mono.just(new AttachmentCleanupService.CleanupResult(
                 TargetCleanupState.CLEANED, null)));
     }
@@ -270,7 +270,7 @@ class JobControlServiceTest {
         assertThat(failed.getStatus().getTargetCleanupState()).isEqualTo(TargetCleanupState.NONE);
         assertThat(job.getStatus().getPhase()).isEqualTo(JobPhase.RUNNING);
         verify(transferRunner).start("job-1");
-        verify(cleanupService, never()).cleanupNewAttachment(any(), any());
+        verify(cleanupService, never()).cleanupNewAttachmentChecked(any(), any());
         assertThat(progressService.find("job-1").orElseThrow().inFlightCount()).isZero();
     }
 
@@ -286,7 +286,7 @@ class JobControlServiceTest {
 
         service.retry("job-1", new RetryRequest(), "alice").block();
 
-        verify(cleanupService).cleanupNewAttachment("target", "new-1");
+        verify(cleanupService).cleanupNewAttachmentChecked("target", "new-1");
         assertThat(failed.getStatus().getUploadState()).isEqualTo(UploadState.PENDING);
         assertThat(failed.getStatus().getNewAttachmentName()).isNull();
         assertThat(failed.getStatus().getNewPermalink()).isNull();
@@ -301,7 +301,7 @@ class JobControlServiceTest {
         failed.getStatus().setNewAttachmentName("new-1");
         failed.getStatus().setTargetCleanupState(TargetCleanupState.PENDING);
         useJob(job, failed);
-        when(cleanupService.cleanupNewAttachment("target", "new-1"))
+        when(cleanupService.cleanupNewAttachmentChecked("target", "new-1"))
             .thenReturn(Mono.just(new AttachmentCleanupService.CleanupResult(
                 TargetCleanupState.FAILED, "delete_timeout")));
 
@@ -454,7 +454,7 @@ class JobControlServiceTest {
         var failed = item("item-1", UploadState.FAILED);
         failed.getStatus().setNewAttachmentName("new-1");
         useJob(job, failed);
-        when(cleanupService.cleanupNewAttachment("target", "new-1"))
+        when(cleanupService.cleanupNewAttachmentChecked("target", "new-1"))
             .thenReturn(Mono.just(new AttachmentCleanupService.CleanupResult(
                 TargetCleanupState.FAILED, "delete_timeout")));
 

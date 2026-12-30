@@ -239,7 +239,7 @@ class TransferItemProcessorTest {
                 ledgerGeneration.set(invocation.getArgument(1));
                 return Mono.just(new AttachmentMigrationState());
             });
-        when(cleanupService.cleanupNewAttachment("target", "new-1"))
+        when(cleanupService.cleanupNewAttachmentChecked("target", "new-1"))
             .thenReturn(Mono.just(new AttachmentCleanupService.CleanupResult(
                 TargetCleanupState.CLEANED, null)));
     }
@@ -393,7 +393,7 @@ class TransferItemProcessorTest {
         assertThat(generation.getPermalink()).isEqualTo("/upload/new-1.txt");
         assertThat(generation.getSourcePermalink()).isEqualTo("/upload/a.txt");
         assertThat(generation.getCreatedAt()).isNotNull();
-        verify(cleanupService, never()).cleanupNewAttachment(anyString(), anyString());
+        verify(cleanupService, never()).cleanupNewAttachmentChecked(anyString(), anyString());
     }
 
     @Test
@@ -453,7 +453,7 @@ class TransferItemProcessorTest {
             .isEqualTo(TargetCleanupState.CLEANED);
         assertThat(item.getStatus().getVerifyStatus()).isNull();
         assertThat(ledgerGeneration.get()).isNull();
-        verify(cleanupService).cleanupNewAttachment("target", "new-1");
+        verify(cleanupService).cleanupNewAttachmentChecked("target", "new-1");
     }
 
     @Test
@@ -484,7 +484,7 @@ class TransferItemProcessorTest {
         assertThat(item.getStatus().getNewAttachmentName()).isEqualTo("new-1");
         assertThat(item.getStatus().getTargetCleanupState())
             .isEqualTo(TargetCleanupState.CLEANED);
-        verify(cleanupService).cleanupNewAttachment("target", "new-1");
+        verify(cleanupService).cleanupNewAttachmentChecked("target", "new-1");
     }
 
     @Test
@@ -493,7 +493,7 @@ class TransferItemProcessorTest {
         when(safeHttpClient.checkLink("http://site.test/upload/new-1.txt"))
             .thenReturn(Mono.just(new LinkCheck(Reachability.UNREACHABLE, 410, "http_410",
                 null, null)));
-        when(cleanupService.cleanupNewAttachment("target", "new-1"))
+        when(cleanupService.cleanupNewAttachmentChecked("target", "new-1"))
             .thenReturn(Mono.just(new AttachmentCleanupService.CleanupResult(
                 TargetCleanupState.FAILED, AttachmentCleanupService.TARGET_POLICY_MISSING)));
         processor.process(job(), "item-1", TransferSettings.defaults(),

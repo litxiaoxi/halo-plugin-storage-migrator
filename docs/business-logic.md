@@ -155,7 +155,7 @@
 
 ### 2.6 附件删除、共享对象与清理结果
 
-- **删除新附件**（`cleanupNewAttachment` / `cleanupNewAttachmentChecked`）：附件名空 → `NONE`；记录不存在 → `CLEANED`；`Checked` 版本先检查共享对象，共享 → `RETAINED_SHARED_OBJECT`。随后 `cleanupExisting`：
+- **删除新附件**（`cleanupNewAttachment` / `cleanupNewAttachmentChecked`，两者行为一致，均先执行共享对象检查）：附件名空 → `NONE`；记录不存在 → `CLEANED`；共享对象 → `RETAINED_SHARED_OBJECT`；共享索引加载/列举失败、无法确认是否共享 → 保留附件，返回 `FAILED` + `SHARED_OBJECT_CHECK_FAILED`（失败结果不降级为空索引，本轮缓存失败后同样保留）。随后 `cleanupExisting`：
   1. 目标策略可用性（Policy 存在、`configMapName` 与 `templateName` 非空、ConfigMap 存在、至少存在一个 `AttachmentHandler`）不满足 → 不发起删除，返回 `FAILED` + `TARGET_POLICY_MISSING`（避免 Halo 协调器吞掉错误后只删记录留存储对象）；
   2. 等待 `attachment-manager` finalizer 最长 30 秒；等待期间记录消失 → `CLEANED`；超时仍无 finalizer → 先尽力调用 `AttachmentService.delete`（handler 删除对象），再删记录；有 finalizer → 直接删记录；
   3. 等待记录消失最长 30 秒（每 500ms）；失败/超时 → `FAILED`（`delete_failed: ...` / `delete_timeout`），记录缺席始终归一为 `CLEANED`。
@@ -394,7 +394,7 @@
 
 **失败清理分支**
 
-- `failAndCleanup`：置 `FAILED` + 错误码/消息，清空校验状态；若已知新附件名，记录 `targetCleanupState=PENDING`，随即调用 `cleanupNewAttachment(targetPolicy, 新附件名)`（不做共享对象检查）删除该新附件记录/对象并回写清理结果 `CLEANED`/`FAILED`（或 `NONE`）与错误，该路径不产生 `RETAINED_SHARED_OBJECT`。
+- `failAndCleanup`：置 `FAILED` + 错误码/消息，清空校验状态；若已知新附件名，记录 `targetCleanupState=PENDING`，随即调用 `cleanupNewAttachmentChecked(targetPolicy, 新附件名)`（先做共享对象检查）删除该新附件记录/对象并回写清理结果 `CLEANED`/`FAILED`/`RETAINED_SHARED_OBJECT`（或 `NONE`）与错误；共享或无法确认共享时保留附件。
 - 未预期异常：若项已终态则忽略；否则已知新附件名走 `failAndCleanup`，未知走 `failWithoutCleanup`。上传返回附件名后持久化 `UPLOADED` 失败时同样按已知新附件名走 `failAndCleanup`：记录错误码 `UPLOAD_FAILED`（消息“保存新附件记录失败（原因）”）、持久化新附件名并把 `targetCleanupState` 置 `PENDING`，随即清理该新附件并回写清理结果；`UPLOADED` 进度状态仅在持久化成功后写入进度采集器。
 - 所有失败项均保留 `sourceCheck` 与已读字节供排查，等待用户重试或放弃。
 
@@ -438,7 +438,7 @@
 2. 附件项重试仅允许 `RUNNING`/`PARTIALLY_FAILED`（`PAUSED` 需先继续），否则 409。
 3. 目标选择：指定 `itemName` 必须存在且为 `FAILED`；未指定时取全部 `FAILED` 项；无目标 → 409。
 4. 逐项处理：
-   - 若该项记录了新附件名，先调用 `cleanupNewAttachment` 清理残留：记录不存在视为已清理；目标策略/配置/handler 不可用或删除失败 → 清理未完成；
+   - 若该项记录了新附件名，先调用 `cleanupNewAttachmentChecked` 清理残留（先做共享对象检查）：记录不存在视为已清理；共享对象/无法确认共享时保留附件；目标策略/配置/handler 不可用或删除失败 → 清理未完成；
    - 乐观更新项（仍须 `FAILED`）：清理未完成时仅回写 `targetCleanupState/targetCleanupError` 并返回 409 `migration.cleanup.pending`；清理完成时重置为 `PENDING`，清空新附件名/链接/缩略图/校验结果/错误/源检查/已传字节，清理状态归 `NONE`，进度采集器同步重置该项。
 5. `PARTIALLY_FAILED` 提升为 `RUNNING`，刷新进度时间；启动转存调度器重新处理 `PENDING` 项；返回详情。
 
@@ -446,7 +446,7 @@
 
 1. 仅允许 `RUNNING`/`PAUSED`/`PARTIALLY_FAILED`。
 2. 目标选择：请求 `itemNames`（去重、去空）：每个必须存在且为 `FAILED`；未提供时取全部 `FAILED` 项，且必须有失败项，否则 409。
-3. 逐项处理：若记录了新附件名，尽力清理残留（失败也继续）；乐观更新项（仍须 `FAILED`）：若清理结果非 `NONE` 则记录清理状态与错误，置 `ABANDONED`，记录 `abandonedBy`/`abandonedAt`；同步更新进度采集器为已放弃。
+3. 逐项处理：若记录了新附件名，尽力清理残留（先做共享对象检查，共享或无法确认共享时保留附件并记录错误；失败也继续）；乐观更新项（仍须 `FAILED`）：若清理结果非 `NONE` 则记录清理状态与错误，置 `ABANDONED`，记录 `abandonedBy`/`abandonedAt`；同步更新进度采集器为已放弃。
 4. 重新评估门禁（与 5.5 同规则）：全部项均闭环且零成功 → 自动转入 `CANCELLED` 并释放锁；`PAUSED` 下若仍有 `PENDING` 项则保持 `PAUSED`（需继续或取消）；存在其它失败项 → `PARTIALLY_FAILED`；全部闭环且有成功项 → 进入改写决策等待或按既有决策流转。
 5. 返回详情。
 

@@ -746,7 +746,7 @@ public class TransferItemProcessor {
                     || status.getTargetCleanupState() != TargetCleanupState.PENDING) {
                     return Mono.just(false);
                 }
-                return cleanupService.cleanupNewAttachment(ctx.targetPolicyName,
+                return cleanupService.cleanupNewAttachmentChecked(ctx.targetPolicyName,
                         ctx.newAttachmentName)
                     .flatMap(result -> extensionOps.update(MigrationItem.class, ctx.itemName,
                         item -> {
