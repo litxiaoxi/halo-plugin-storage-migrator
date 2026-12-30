@@ -83,7 +83,7 @@
 - **乐观锁**：扩展记录更新均基于读取到的 `metadata.version`，冲突时重新读取并按需重试。通用扩展更新（任务/附件项状态与计数、锁心跳等，`ExtensionOps.update`）与台账追加最多 5 次尝试（首次 + 4 次重试）；删除类操作（清理删除附件、强制兜底删除记录、锁释放）最多 3 次尝试；改写记录与回滚记录最多 3 次尝试（首次 + 2 次冲突重算）。状态更新回调内先校验前置状态，竞争失败时返回当前状态或 409。
 - **幂等**：后台驱动（转存、改写、取消收敛、回滚、清理、清理重试）每次只处理当前阶段的待办项；同一驱动在进程内以任务名去重：转存、改写、取消收敛、回滚驱动重复启动仅置“重跑”标记，清理（`CleaningRunner`）与终态清理重试（`CleanupRetryRunner`）驱动重复启动直接返回；崩溃恢复可安全重跑。
 - **只读接口不写入、不触发恢复**：查询类接口与 启动/巡检 恢复完全分离；查询只读取扩展存储与内存态。
-- **操作者与审计**：写操作从请求主体取操作者（缺省 `system`），持久化到任务/项字段：`createdBy`、`pausedBy/pausedAt`、`rewriteDecidedBy/At`、`confirmedBy/At`、`cancelledBy/At/cancelledFromPhase`、`rollbackStartedBy/At`、`rollbackDispositionBy/At`、`abortedBy/At/abortReason/abortedFromPhase`、`abandonedBy/At`、`forceFinalizedBy/At/Reason/Target`。
+- **操作者与审计**：写操作从请求主体取操作者（缺省 `system`），持久化到任务/项字段：`createdBy`、`pausedBy/pausedAt`、`rewriteDecidedBy/At`、`confirmedBy/At`、`cancelledBy/At/cancelledFromPhase`、`rollbackStartedBy/At`、`rollbackDispositionBy/At`、`abortedBy/At/abortReason/abortedFromPhase`、`abandonedBy/At`、`forceFinalizedBy/At`、`forceFinalizeReason/forceFinalizeTarget`。
 - **错误约定**：业务错误统一为 `code` + 中文 `message` + 结构化 `details`；未知错误返回 500 与 traceId。错误码见各操作说明中的 `code` 定义。
 
 ---
@@ -96,7 +96,7 @@
 
 1. 源/目标策略名非空、不相等；`attachmentNames` 非空、不含空串、去重保序。
 2. 解析源/目标策略及其 ConfigMap；任一策略不存在返回 404 `migration.policy.notFound`。
-3. 逐个读取附件；不存在返回 404 `migration.attachment.notFound`；必须属于源策略且不在删除中（`deletionTimestamp != null`），否则返回 422 `migration.request.attachmentNotInSourcePolicy`（`reason` 为 `not_in_source_policy` / `terminating` / 两者兼有）。
+3. 逐个读取附件；不存在返回 404 `migration.attachment.notFound`；必须属于源策略且不在删除中（`deletionTimestamp != null`），否则返回 422 `migration.request.attachmentNotInSourcePolicy`（`reason` 为 `not_in_source_policy` / `terminating` / 两者兼有时的 `not_in_source_policy_and_terminating`）。
 4. 读取站点外网 origin、全部附件、血统台账，为所选旧附件构建 URL 目录：
    - 自有 URL = 永久链接（优先 `storage.halo.run/uri` 注解中的编码路径，其次 `status.permalink`，缺失时只读调用 handler 计算）+ 全部缩略图 URL。
    - **历史别名**：沿台账世代链向上遍历，祖先世代对应的旧附件记录已缺失或处于删除中时，把该世代的源永久链接与源缩略图并入有效 URL；同血统仍存活但未被选中的附件**不参与**映射与改写。
@@ -155,7 +155,7 @@
 
 ### 2.6 附件删除、共享对象与清理结果
 
-- **删除新附件**（`cleanupNewAttachment` / `cleanupNewAttachmentChecked`，两者行为一致，均先执行共享对象检查）：附件名空 → `NONE`；记录不存在 → `CLEANED`；共享对象 → `RETAINED_SHARED_OBJECT`；共享索引加载/列举失败、无法确认是否共享 → 保留附件，返回 `FAILED` + `SHARED_OBJECT_CHECK_FAILED`（失败结果不降级为空索引，本轮缓存失败后同样保留）。随后 `cleanupExisting`：
+- **删除新附件**（`cleanupNewAttachment` / `cleanupNewAttachmentChecked`，两者行为一致，均先执行共享对象检查）：附件名空 → `NONE`；记录不存在 → `CLEANED`；共享对象 → `RETAINED_SHARED_OBJECT`；共享索引加载/列举失败、无法确认是否共享 → 保留附件，返回 `FAILED` + `shared_object_check_failed`（常量 `SHARED_OBJECT_CHECK_FAILED` 的实际取值；失败结果不降级为空索引，本轮缓存失败后同样保留）。随后 `cleanupExisting`：
   1. 目标策略可用性（Policy 存在、`configMapName` 与 `templateName` 非空、ConfigMap 存在、至少存在一个 `AttachmentHandler`）不满足 → 不发起删除，返回 `FAILED` + `TARGET_POLICY_MISSING`（避免 Halo 协调器吞掉错误后只删记录留存储对象）；
   2. 等待 `attachment-manager` finalizer 最长 30 秒；等待期间记录消失 → `CLEANED`；超时仍无 finalizer → 先尽力调用 `AttachmentService.delete`（handler 删除对象），再删记录；有 finalizer → 直接删记录；
   3. 等待记录消失最长 30 秒（每 500ms）；失败/超时 → `FAILED`（`delete_failed: ...` / `delete_timeout`），记录缺席始终归一为 `CLEANED`。
@@ -178,9 +178,9 @@
 
 ### 2.8 管理员应急操作前置校验
 
-以下操作除管理员权限外，请求体必须 `confirm=true` 且提供非空 `reason`，否则 422（`migration.job.confirmRequired` / `migration.job.reasonRequired`）；其中 `cleanup-retry`、`force-abort` 请求体缺失时先返回 400 `migration.request.invalid`：
+以下操作除管理员权限外，在需要时请求体必须 `confirm=true` 且提供非空 `reason`，否则 422（`migration.job.confirmRequired` / `migration.job.reasonRequired`）；其中 `cleanup-retry`、`force-abort` 请求体缺失时先返回 400 `migration.request.invalid`：
 
-- `cleanup-retry` 且 `includeRetainedReferenced=true`（重新扫描并清理“因被引用保留”项）；仅记录应用日志与临时锁 `createdBy`，不持久化到任务/附件项审计字段；
+- `cleanup-retry` 且 `includeRetainedReferenced=true`（重新扫描并清理“因被引用保留”项）：需 `confirm`/`reason`；仅记录应用日志与临时锁 `createdBy`，不持久化到任务/附件项审计字段。`includeRetainedReferenced` 为 `false` 或缺省时只做常规清理重试，不要求 `confirm`/`reason`；
 - `force-finalize`（强制兜底删除单个清理项对应附件记录）：另需请求体 `target` 为 `OLD_ATTACHMENT`/`NEW_ATTACHMENT`（否则 400），附件项须属于该任务、附件记录存在，且对应清理状态处于失败态或记录处于删除中（否则 409）；
 - `force-abort`（强制终止任意非终态任务）。
 
@@ -208,7 +208,7 @@
    - 最新项为 `FAILED`/`ABANDONED` → `FAILED`；否则 `NOT_MIGRATED`。
    - 附件项/任务阶段快照按源策略缓存 2 秒；经 Console API 的写接口完成后立即失效该缓存（后台驱动写入不主动失效，等待 2 秒 TTL 过期）。
 5. 未指定状态过滤时：先分页，再仅对当前页计算状态与血统概览；指定状态过滤时：先对全部过滤结果计算状态并按状态筛选，再分页，计算当前页血统概览。
-6. 引用统计（`ReferenceStatsService`）：不随附件列表同步计算；由 `POST /attachments/-/reference-stats`（见 3.12）按需计算，按附件有效 URL（自有 + 历史别名）扫描全部非排除记录，统计引用该附件的不同记录数与按模型分布；结果按 URL 映射签名缓存 30 秒。
+6. 引用统计（`ReferenceStatsService`）：不随附件列表同步计算；由 `POST /attachments/-/reference-stats`（见 3.12）按需计算，按附件有效 URL（自有 + 历史别名）扫描全部非排除记录，统计引用该附件的不同记录数与按模型分布；结果按 URL 映射签名缓存 10 分钟（`ReferenceStatsService.CACHE_TTL`）；请求可传 `refresh=true` 跳过缓存重新计算。
 7. 血统概览：血统标识、同血统仍存活附件名、最新任务名（来自台账）；每个附件返回 `AttachmentSummary`（含永久链接、缩略图、标签、创建时间、`migrationState`、`migrationStatus`；`referenceStats` 缺省为空，由前端按需调用引用统计接口补充）。
 
 ### 3.3 查询附件分组 `GET /attachment-groups`
@@ -224,7 +224,7 @@
 ### 3.5 查询任务列表 `GET /jobs`
 
 1. 列出全部任务，按创建时间倒序、名称升序排序后分页。
-2. 每个任务统计附件项数量、成功/失败/放弃计数、总字节/已转存字节（由附件项实时派生），改写计数取任务持久化状态。
+2. 每个任务统计附件项数量、成功/失败/放弃计数、总字节/已转存字节：带派生字段标记（`derivedSchemaVersion`）且非 `ABORTED` 的任务直接读取任务持久化状态中的计数字段（这些字段在转存批次收尾、控制操作与清理结束时刷新），仅旧数据缺少派生字段或 `ABORTED` 任务才列举附件项实时重算；改写计数取任务持久化状态。
 3. 计算 `hasPendingCleanup`（终态可重试清理标记）与 `hasRetainedReferenced`；对 `ABORTED` 任务额外扫描目标策略中带本任务注解且不属于已转存新附件的残留（`abortedAnnotatedResidue`）计入待清理标记。
 4. 汇总字段含源/目标策略、改写决策、暂停请求、处置选择、创建人、各时间点。
 
@@ -236,7 +236,7 @@
 4. 完整详情计算“同血统仍存活但未选中”的附件列表（读取全部附件，失败时返回空列表，不阻塞详情）。
 5. 若当前全局锁由本任务持有，返回 `activeLock`。
 6. `includeLists=false`（查询参数）为轻量详情：不列附件项/改写项、不读取全部附件，以任务持久化状态中的派生计数与清理分布为基础；`RUNNING`/`PAUSED` 且本进程存在内存进度采集器时，转存项计数（成功/失败/放弃/进行中）与总字节/已转字节取实时快照；旧数据缺少派生字段或 `ABORTED` 任务时仅重新读取附件项/改写项重算计数，仍返回轻量结构；`items`、`rewriteItems` 与 `sameLineageLiveAttachments` 返回空数组，同血统附件可通过 `GET /jobs/{name}/same-lineage-attachments`（见 3.13）读取（当前前端未调用）；前端改用分页子资源读取列表。
-7. 状态变更（暂停/重试/放弃/确认/回滚处置/强制终止等）在返回轻量详情前会先刷新持久化派生计数，保证响应与后续轮询一致。
+7. 重试、放弃、确认、终止、回滚冲突处置、强制兜底清理、终态清理重试等状态变更在返回轻量详情前会先刷新持久化派生计数，保证响应与后续轮询一致；暂停、取消、整任务回滚启动与回滚处置 `KEEP_NEW` 分支返回前不额外刷新，计数由后续驱动或下一次详情读取刷新。
 
 ### 3.7 查询附件项列表 `GET /jobs/{name}/items`
 
@@ -272,14 +272,43 @@
 
 ### 3.12 查询附件引用统计 `POST /attachments/-/reference-stats`
 
-1. 请求体必填（缺失返回 400 `migration.request.invalid`）；`attachmentNames` 为附件名列表；去空去重，最多取 `ReferenceStatsService.MAX_ATTACHMENT_NAMES`（10000）个，空列表或 `attachmentNames=null` 返回空映射。
+1. 请求体必填（缺失返回 400 `migration.request.invalid`）；`attachmentNames` 为附件名列表；去空去重后超过 `ReferenceStatsService.MAX_ATTACHMENT_NAMES`（10000）个返回 400 `migration.request.invalid`（不截断），空列表或 `attachmentNames=null` 返回空映射；`refresh=true` 时跳过缓存重新计算。
 2. 读取对应附件并按有效 URL（自有 + 历史别名）扫描全部公开 API 可读的非排除记录，返回 `附件名 -> { referencedRecordCount, byModel[] }`；不存在的附件不返回。
-3. 结果按 URL 映射签名缓存 30 秒。
+3. 结果按 URL 映射签名缓存 10 分钟（`ReferenceStatsService.CACHE_TTL`），`refresh=true` 时强制重算并更新缓存。
 
 ### 3.13 查询任务同血统存活附件 `GET /jobs/{name}/same-lineage-attachments`
 
 1. 任务不存在 404。
 2. 读取任务全部附件项，基于所选附件与全部附件计算血统目录，返回“同血统仍存活但未被选中”的附件列表（附件名、血统标识、策略名、永久链接、原因）；读取全部附件失败时返回空列表。
+
+### 3.14 分批预检与影响面分析 `selections` / `analyses`（控制台新建向导使用）
+
+控制台向导按批次提交附件名并异步执行兼容性预检与影响面扫描，数据以文件形式保存在 Halo 工作目录 `${halo.work-dir}/storage-migrator/analyses`（不写入 Halo 数据库，见 PRIVACY.md）；单个选择快照与结果不驻留内存，可分页读取。
+
+**选择快照**
+
+- `POST /selections`：请求体必填，`sourcePolicyName`/`targetPolicyName` 非空且不相等（否则 400 `migration.request.invalid`）；创建空选择快照（名称 `selection-<随机>`），记录创建者与时间，返回 `id`、`sourcePolicyName`、`targetPolicyName`、`total`、`partCount`、`finalized`、`createdAt`。
+- `POST /selections/{name}/names`：请求体 `names` 必填且非空；单次最多 500 个（超出 400 `must_contain_at_most_500_items`），不允许空串（400 `contains_blank`）；已 `finalized` 返回 400 `already_finalized`；名称不存在 404 `migration.selection.notFound`，非法名称 400；重复名称忽略（按请求幂等追加），返回更新后的快照视图。
+- `POST /selections/{name}/finalize`：冻结选择快照；空选择（`total=0`）返回 400 `must_not_be_empty`；不存在 404；冻结后不可再追加名称。
+- `GET /selections/{name}`：读取选择快照进度与总数。
+
+**分析任务**
+
+- `POST /analyses`：请求体必填，`type` 必须为 `PRECHECK` 或 `PREVIEW`（不区分大小写，否则 400）；`selectionId` 必填且对应选择快照已 `finalized`（否则 400；不存在 404 `migration.selection.notFound`）；`PREVIEW` 要求选择非空（400）；创建 `PENDING` 任务（名称 `analysis-<随机>`），记录创建者与时间并立即返回，由后台 worker 异步执行；`PRECHECK` 额外创建一个空选择快照（`compatibleSelectionId`），用于收集兼容附件名，完成后冻结。
+- `GET /analyses/{name}`：读取任务状态（`PENDING`/`RUNNING`/`FINALIZING`/`COMPLETED`/`FAILED`/`CANCELLED`）、类型、进度 `processed`/`total`、`attempts`、`error` 与各结果分页信息（`precheck`、`records`、`impacts`、`errors` 各自的 `pageCount`/`total`）。
+- `POST /analyses/{name}/cancel`：任务已完成返回 400 `already_completed`；置 `CANCELLED`（worker 在每次提交批次结果前检查取消标记，不再提交后续结果）。
+- `POST /analyses/{name}/retry`：仅 `FAILED` 任务可重试（否则 400 `not_failed`）；置回 `PENDING` 并清空错误，重试失败批次（`PREVIEW` 重新执行时清空旧结果）。
+- 后台 worker 每 250ms 取一个活动任务处理：`PRECHECK` 每批 20 个附件名（单批超时 45 秒），每批生成一页结果（逐项 `PrecheckItem`、源链接警告、目标策略摘要）；`PREVIEW` 对完整选择执行一次整站扫描（总预算 10 分钟，记录扫描超时 120 秒），合并命中记录；任务失败时置 `FAILED`、`attempts+1` 并记录错误消息。
+
+**结果分页**（`page` 默认 1，必须 ≥1，否则 400 `must_be_positive`；超界取最后一页；类型不匹配返回 400 `has_different_type`）
+
+- `GET /analyses/{name}/precheck`（每页 20）：`items`、`warnings`、`targetPolicy`、`complete`，完成后附带 `summaryCompatible`/`summaryIncompatible`。
+- `GET /analyses/{name}/records`（每页 50）：影响面命中记录（分页合并结果，字段路径、涉及附件名与替换次数）。
+- `GET /analyses/{name}/impacts`（每页 50）：每个所选附件的引用记录数、按模型分布 `byModel` 与 `unreferenced`。
+- `GET /analyses/{name}/errors`（每页 50）：引用扫描读取失败列表（按记录定位去重）。
+- `GET /analyses/{name}/summary`：仅 `PREVIEW` 且 `COMPLETED` 时返回（否则 400 `is_not_complete`），含 `summary`（命中记录数、按模型分布、总替换次数）、`sameLineage`（同血统存活未选附件）与 `errorCount`。
+
+**保留期限**：worker 每 10 分钟清理一次，终态（`COMPLETED`/`CANCELLED`/`FAILED`）分析任务在最后更新 24 小时后删除整个任务目录，未被任何分析任务引用的选择快照在 24 小时后删除；未终态任务与其引用的选择不受清理影响。
 
 ---
 
@@ -287,7 +316,7 @@
 
 ### 4.1 兼容性预检 `POST /precheck`
 
-1. 请求体必填；按 2.1 解析并校验选择（源/目标策略不同、附件存在且属源策略、非删除中、无映射冲突）。
+1. 请求体必填；`attachmentNames` 数量（去重前）超过 `PrecheckService.MAX_BATCH_SIZE`（25）返回 400 `migration.request.invalid`；按 2.1 解析并校验选择（源/目标策略不同、附件存在且属源策略、非删除中、无映射冲突）。控制台向导使用分批分析接口（见 3.14）。
 2. 对每个所选附件执行 2.2 兼容性判定，生成 `COMPATIBLE`/`INCOMPATIBLE` 及逐项原因列表；汇总兼容/不兼容数量。
 3. 并发（6）做旧附件源链接可达性探测：
    - 解析旧附件绝对 URL（永久链接 + 站点外网 origin），无法解析或不存外网地址 → `SOURCE_UNRESOLVED` 警告；
@@ -297,7 +326,7 @@
 
 ### 4.2 影响面预检 `POST /preview`
 
-1. 请求体必填；`options.rewriteReferences` 缺省按 `true` 处理（影响面主要展示改写范围）。
+1. 请求体必填；`attachmentNames` 数量（去重前）超过 `PreviewService.MAX_BATCH_SIZE`（25）返回 400 `migration.request.invalid`；`options.rewriteReferences` 缺省按 `true` 处理（影响面主要展示改写范围）。控制台向导使用分批分析接口（见 3.14）。
 2. 按 2.1 解析选择（含映射冲突校验）。
 3. 由所选附件有效 URL（含历史别名）构建匹配模式；无模式时不扫描记录，仍返回响应壳（零值汇总、空记录/错误列表，`attachments` 为每个所选附件生成零引用影响项，并返回同血统附件列表）。
 4. 按 2.4 扫描全部非排除扩展记录（总超时 120 秒），得到命中记录及其字段命中（路径、涉及附件、替换次数）、读取失败记录、缺失记录。若存在读取尝试且全部失败、零命中 → 500 让客户端重试，避免误报“无影响”。
@@ -394,7 +423,7 @@
 
 **失败清理分支**
 
-- `failAndCleanup`：置 `FAILED` + 错误码/消息，清空校验状态；若已知新附件名，记录 `targetCleanupState=PENDING`，随即调用 `cleanupNewAttachmentChecked(targetPolicy, 新附件名)`（先做共享对象检查）删除该新附件记录/对象并回写清理结果 `CLEANED`/`FAILED`/`RETAINED_SHARED_OBJECT`（或 `NONE`）与错误；共享或无法确认共享时保留附件。
+- `failAndCleanup`：置 `FAILED` + 错误码/消息，清空校验状态；若已知新附件名，记录 `targetCleanupState=PENDING`，随即调用 `cleanupNewAttachmentChecked(targetPolicy, 新附件名)`（先做共享对象检查）删除该新附件记录/对象并回写清理结果 `CLEANED`/`FAILED`/`RETAINED_SHARED_OBJECT` 与错误（该分支仅在新附件名非空时执行，不会返回 `NONE`）；共享或无法确认共享时保留附件。
 - 未预期异常：若项已终态则忽略；否则已知新附件名走 `failAndCleanup`，未知走 `failWithoutCleanup`。上传返回附件名后持久化 `UPLOADED` 失败时同样按已知新附件名走 `failAndCleanup`：记录错误码 `UPLOAD_FAILED`（消息“保存新附件记录失败（原因）”）、持久化新附件名并把 `targetCleanupState` 置 `PENDING`，随即清理该新附件并回写清理结果；`UPLOADED` 进度状态仅在持久化成功后写入进度采集器。
 - 所有失败项均保留 `sourceCheck` 与已读字节供排查，等待用户重试或放弃。
 
@@ -409,7 +438,7 @@
    - 已做改写决策且为 `false` → `AWAITING_CONFIRM`；
    - 尚未决策 → `AWAITING_REWRITE_DECISION`（改写决策无默认值，始终先进入等待）。
 3. 无 `FAILED` 项且存在未结论项 → 不流转，保持 `RUNNING` 继续调度。
-4. 暂停收尾：`RUNNING` 且 `pauseRequested=true` 且无在途项 → `PAUSED`（清请求标记，记录暂停时间与操作者）。
+4. 暂停收尾：`RUNNING` 且 `pauseRequested=true` 且无在途项 → `PAUSED`（清请求标记，记录暂停时间与操作者）。**实际收尾顺序中暂停收尾优先于上述 1–3**：调度器与控制的收尾逻辑在 `RUNNING` 下先判断 `pauseRequested` 且无在途项，成立即转 `PAUSED`（即使已有 `FAILED` 项或全部项已结论且零成功也不流转），只有未请求暂停且全部项均为结论态时才调用 `nextPhase` 按 1–3 判定；任务处于 `PAUSED` 时继续/放弃等控制操作才会触发门禁流转。
 5. 阶段变化后的统一收尾：`PAUSED` 清暂停标记；进入非 `RUNNING`/`PAUSED` 关闭进度采集并清理暂停协调状态；进入 `REWRITING` 启动改写驱动；进入终态释放 `MIGRATION` 锁。
 
 ---
@@ -446,7 +475,7 @@
 
 1. 仅允许 `RUNNING`/`PAUSED`/`PARTIALLY_FAILED`。
 2. 目标选择：请求 `itemNames`（去重、去空）：每个必须存在且为 `FAILED`；未提供时取全部 `FAILED` 项，且必须有失败项，否则 409。
-3. 逐项处理：若记录了新附件名，尽力清理残留（先做共享对象检查，共享或无法确认共享时保留附件并记录错误；失败也继续）；乐观更新项（仍须 `FAILED`）：若清理结果非 `NONE` 则记录清理状态与错误，置 `ABANDONED`，记录 `abandonedBy`/`abandonedAt`；同步更新进度采集器为已放弃。
+3. 逐项处理：若记录了新附件名，尽力清理残留（先做共享对象检查：共享对象时保留附件且不记录清理错误，`targetCleanupError` 置空；无法确认共享时保留附件并记录 `shared_object_check_failed` 错误；失败也继续）；乐观更新项（仍须 `FAILED`）：若清理结果非 `NONE` 则记录清理状态与错误，置 `ABANDONED`，记录 `abandonedBy`/`abandonedAt`；同步更新进度采集器为已放弃。
 4. 重新评估门禁（与 5.5 同规则）：全部项均闭环且零成功 → 自动转入 `CANCELLED` 并释放锁；`PAUSED` 下若仍有 `PENDING` 项则保持 `PAUSED`（需继续或取消）；存在其它失败项 → `PARTIALLY_FAILED`；全部闭环且有成功项 → 进入改写决策等待或按既有决策流转。
 5. 返回详情。
 
@@ -774,7 +803,7 @@
 
 ### 10.6 失败/放弃项残留清理（`ResidualCleanupService`，回滚时执行）
 
-1. 若无 `FAILED`/`ABANDONED` 项则跳过；任务不存在时不跳过，仍列举附件项并逐项清理（任务目标策略为空时才使用项上的目标策略）。
+1. 若无 `FAILED`/`ABANDONED` 项则跳过；任务不存在时不跳过，仍列举附件项并逐项清理（扫描目标策略附件固定使用任务目标策略；逐项清理时优先使用附件项 `spec.targetPolicyName`，为空时才回退任务目标策略）。
 2. 扫描目标策略中带本任务注解的附件，排除任何已转存项记录的新附件名（保护）；按 `migrated-from` 建立索引。
 3. 逐项：合并注解扫描候选与已记录新附件名，全部按 `cleanupNewAttachmentChecked` 清理（失败/共享/成功聚合为 `FAILED`/`RETAINED_SHARED_OBJECT`/`CLEANED`），回写项的新附件名（原空时取首个候选）与清理状态/错误；若只有一个已记录新附件且状态已是 `CLEANED`/`RETAINED_SHARED_OBJECT` 则跳过。
 4. 全程尽力而为，不阻塞回滚收尾。

@@ -19,6 +19,33 @@ rules:
   - apiGroups: ["console.api.storage-migrator.litx.cn"]
     resources: ["attachments/reference-stats", "precheck", "preview"]
     verbs: ["create"]
+  # 分批预检/影响面分析：POST /selections、/selections/{name}/names|finalize、
+  # POST /analyses、/analyses/{name}/cancel|retry 按 Halo RequestInfoFactory 解析为
+  # resource=selections|analyses（子资源为 names/finalize/cancel/retry）、verb=create。
+  - apiGroups: ["console.api.storage-migrator.litx.cn"]
+    resources:
+      [
+        "selections",
+        "selections/names",
+        "selections/finalize",
+        "analyses",
+        "analyses/cancel",
+        "analyses/retry",
+      ]
+    verbs: ["create"]
+  # GET /selections/{name}、GET /analyses/{name} 及其 precheck/records/impacts/errors/summary 分页。
+  - apiGroups: ["console.api.storage-migrator.litx.cn"]
+    resources:
+      [
+        "selections",
+        "analyses",
+        "analyses/precheck",
+        "analyses/records",
+        "analyses/impacts",
+        "analyses/errors",
+        "analyses/summary",
+      ]
+    verbs: ["get", "list"]
   - apiGroups: ["console.api.storage-migrator.litx.cn"]
     resources: ["active-job"]
     verbs: ["get", "list"]
@@ -51,6 +78,7 @@ rules:
     resources:
       [
         "jobs/progress",
+        "jobs/health-check",
         "jobs/rollback-warnings",
         "jobs/same-lineage-attachments",
         "jobs/items",

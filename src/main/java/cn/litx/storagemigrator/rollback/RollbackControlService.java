@@ -145,10 +145,10 @@ public class RollbackControlService {
                             .flatMap(latest -> itemProcessor
                                 .applyConflictAction(latest, item, action))
                             .flatMap(updated -> {
+                                log.info("Rollback conflict of job {} item {} resolved as {} "
+                                        + "by {}", jobName, targetName, action,
+                                    Texts.defaultIfBlank(operator, "system"));
                                 if (phase == JobPhase.ROLLBACK_AWAITING_CONFLICT) {
-                                    log.info("Rollback conflict of job {} item {} resolved as {} "
-                                            + "by {}", jobName, targetName, action,
-                                        Texts.defaultIfBlank(operator, "system"));
                                     return finishWholeRollbackConflicts(jobName);
                                 }
                                 return refreshRewriteCounts(jobName)
@@ -264,7 +264,9 @@ public class RollbackControlService {
                         return itemProcessor.applyConflictAction(job, item, action)
                             .flatMap(resolved -> afterSingleRollback(jobName, resolved));
                     });
-            });
+            })
+            .doOnNext(detail -> log.info("Job {} rewrite item {} single rollback finished by {}",
+                jobName, targetName, Texts.defaultIfBlank(operator, "system")));
     }
 
     private Mono<RewriteItemDetail> afterSingleRollback(String jobName, RewriteItem updated) {

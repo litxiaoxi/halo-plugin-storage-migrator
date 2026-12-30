@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -26,6 +27,7 @@ import run.halo.app.extension.ReactiveExtensionClient;
  * {@code POST /jobs/{name}/retry} (rewrite-item branch) and
  * {@code POST /jobs/{name}/rewrite-items/{rewriteItemName}/exclude}.
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class RewriteControlService {
@@ -74,6 +76,11 @@ public class RewriteControlService {
                     if (targets.isEmpty()) {
                         return Mono.error(invalidState(phase, ACTION_RETRY));
                     }
+                }
+                var by = Texts.defaultIfBlank(operator, "system");
+                for (var target : targets) {
+                    log.info("Job {} rewrite item {} retry requested by {}", jobName,
+                        itemName(target), by);
                 }
                 return Flux.fromIterable(targets)
                     .concatMap(item -> resetForRetry(jobName, item, phase))
@@ -159,6 +166,8 @@ public class RewriteControlService {
                             if (!applied.get()) {
                                 return Mono.error(invalidState(phase, ACTION_EXCLUDE));
                             }
+                            log.info("Job {} rewrite item {} excluded by {}", jobName,
+                                targetName, Texts.defaultIfBlank(operator, "system"));
                             return rewriteRunner.refreshAndEvaluate(jobName)
                                 .then(jobQueryService.detail(jobName, false));
                         });
