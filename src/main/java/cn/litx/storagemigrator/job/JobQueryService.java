@@ -72,13 +72,11 @@ public class JobQueryService {
                     .thenComparing(JobQueryService::jobName,
                         Comparator.nullsLast(Comparator.naturalOrder())));
                 var page = pageParams.slice(sorted);
-                return Flux.fromIterable(page.getItems())
-                    .concatMap(job -> extensionOps.listItems(jobName(job))
-                        .flatMap(items -> abortedAnnotatedResidue(job, items)
-                            .map(residue -> toSummary(job, items, residue))))
-                    .collectList()
-                    .map(summaries -> new ListResult<>(page.getPage(), page.getSize(),
-                        page.getTotal(), summaries));
+                var summaries = page.getItems().stream()
+                    .map(JobQueryService::summaryFromStatus)
+                    .toList();
+                return Mono.just(new ListResult<>(page.getPage(), page.getSize(),
+                    page.getTotal(), summaries));
             });
     }
 
@@ -126,13 +124,8 @@ public class JobQueryService {
     }
 
     private Mono<JobDetail> lightweightDetail(MigrationJob job) {
-        var status = job.getStatus();
-        // Legacy statuses lack persisted derived counters, and ABORTED jobs need
-        // the item list to detect annotated target residues; both fall back to
-        // an item-derived detail that still honors includeLists=false.
-        if (!hasPersistedDerived(status) || JobStatusCalculator.phaseOf(job) == JobPhase.ABORTED) {
-            return detailFromItems(job, false);
-        }
+        // Polling reads only persisted status; legacy counters are refreshed by
+        // background maintenance rather than by reading every item on each poll.
         return lockService.findLock()
             .map(lock -> buildLightweightDetail(job, lock.orElse(null)));
     }
@@ -174,31 +167,41 @@ public class JobQueryService {
     public Mono<ListResult<ItemDetail>> listItems(String jobName, String state,
         PageParams pageParams) {
         var filter = parseUploadState(state);
-        return requireJob(jobName).flatMap(job -> extensionOps.listItems(jobName)
-            .map(items -> {
-                var ordered = sortItems(job, items);
-                var filtered = filter == null ? ordered : ordered.stream()
-                    .filter(item -> uploadStateOf(item) == filter)
-                    .toList();
-                var page = pageParams.slice(filtered);
-                return new ListResult<>(page.getPage(), page.getSize(), page.getTotal(),
-                    page.getItems().stream().map(JobQueryService::toItemDetail).toList());
-            }));
+        var stateName = filter == null ? null : filter.name();
+        if (!pageParams.isPaged()) {
+            return requireJob(jobName).flatMap(job -> extensionOps.listItems(jobName)
+                .map(items -> {
+                    var page = pageParams.slice(sortItems(job, items));
+                    return new ListResult<>(page.getPage(), page.getSize(), page.getTotal(),
+                        page.getItems().stream().map(JobQueryService::toItemDetail).toList());
+                }));
+        }
+        return requireJob(jobName).flatMap(job -> extensionOps.pageItems(jobName, stateName,
+                pageParams.page() - 1, pageParams.size()))
+            .map(page -> new ListResult<>(pageParams.page(), pageParams.size(),
+                page.getTotal(), page.getItems().stream()
+                    .map(JobQueryService::toItemDetail).toList()));
     }
 
     /** Paginated rewrite items of a job, ordered by extension name. */
     public Mono<ListResult<RewriteItemDetail>> listRewriteItems(String jobName, String state,
         PageParams pageParams) {
         var filter = parseRewriteState(state);
-        return requireJob(jobName).flatMap(job -> extensionOps.listRewriteItems(jobName)
-            .map(items -> {
-                var filtered = filter == null ? items : items.stream()
-                    .filter(item -> rewriteStateOf(item) == filter)
-                    .toList();
-                var page = pageParams.slice(filtered);
-                return new ListResult<>(page.getPage(), page.getSize(), page.getTotal(),
-                    page.getItems().stream().map(JobQueryService::toRewriteItemDetail).toList());
-            }));
+        var stateName = filter == null ? null : filter.name();
+        if (!pageParams.isPaged()) {
+            return requireJob(jobName).flatMap(job -> extensionOps.listRewriteItems(jobName)
+                .map(items -> {
+                    var page = pageParams.slice(items);
+                    return new ListResult<>(page.getPage(), page.getSize(), page.getTotal(),
+                        page.getItems().stream()
+                            .map(JobQueryService::toRewriteItemDetail).toList());
+                }));
+        }
+        return requireJob(jobName).flatMap(job -> extensionOps.pageRewriteItems(jobName,
+                stateName, pageParams.page() - 1, pageParams.size()))
+            .map(page -> new ListResult<>(pageParams.page(), pageParams.size(),
+                page.getTotal(), page.getItems().stream()
+                    .map(JobQueryService::toRewriteItemDetail).toList()));
     }
 
     private Mono<MigrationJob> requireJob(String name) {
@@ -218,15 +221,48 @@ public class JobQueryService {
                 return Mono.just(new ActiveJobResponse(true, info, null));
             }
             return client.fetch(MigrationJob.class, activeJobName)
-                .flatMap(job -> extensionOps.listItems(activeJobName)
-                    .flatMap(items -> abortedAnnotatedResidue(job, items)
-                        .map(residue -> new ActiveJobResponse(true, info,
-                            toSummary(job, items, residue)))))
+                .map(job -> new ActiveJobResponse(true, info, summaryFromStatus(job)))
                 .defaultIfEmpty(new ActiveJobResponse(true, info, null));
         });
     }
 
     // ------------------------------------------------------------------ summary/detail
+
+    /** Summary from persisted counters only; never reads job items. */
+    private static JobSummary summaryFromStatus(MigrationJob job) {
+        var summary = new JobSummary();
+        var status = job.getStatus() == null ? new MigrationJob.Status() : job.getStatus();
+        var spec = job.getSpec();
+        summary.setName(jobName(job));
+        summary.setPhase(status.getPhase());
+        summary.setSourcePolicyName(spec == null ? null : spec.getSourcePolicyName());
+        summary.setTargetPolicyName(spec == null ? null : spec.getTargetPolicyName());
+        summary.setRewriteReferences(JobStatusCalculator.rewriteDecision(job));
+        summary.setPauseRequested(Boolean.TRUE.equals(status.getPauseRequested()));
+        summary.setRewriteItemCount(intValue(status.getRewriteItemCount()));
+        summary.setRewrittenCount(intValue(status.getRewrittenCount()));
+        summary.setFailedRewriteItemCount(intValue(status.getFailedRewriteItemCount()));
+        summary.setOldAttachmentDisposition(status.getOldAttachmentDisposition());
+        summary.setNewAttachmentDisposition(status.getNewAttachmentDisposition());
+        summary.setCreatedBy(spec == null ? null : spec.getCreatedBy());
+        summary.setCreationTimestamp(job.getMetadata() == null
+            ? null : Times.format(job.getMetadata().getCreationTimestamp()));
+        summary.setStartedAt(Times.format(status.getStartedAt()));
+        summary.setFinishedAt(Times.format(status.getFinishedAt()));
+        summary.setLastProgressAt(Times.format(status.getLastProgressAt()));
+        summary.setAttachmentCount(intValue(status.getAttachmentCount()));
+        summary.setTransferredCount(intValue(status.getTransferredCount()));
+        summary.setFailedCount(intValue(status.getFailedCount()));
+        summary.setAbandonedCount(intValue(status.getAbandonedCount()));
+        summary.setTotalBytes(longValue(status.getTotalBytes()));
+        summary.setTransferredBytes(longValue(status.getTransferredBytes()));
+        summary.setHasPendingCleanup(JobStatusCalculator.hasPendingCleanup(
+            summary.getPhase(), summary.getOldAttachmentDisposition(),
+            status.getOldAttachmentCleanupSummary(), status.getTargetCleanupSummary()));
+        summary.setHasRetainedReferenced(JobStatusCalculator.hasRetainedReferenced(
+            status.getOldAttachmentCleanupSummary(), status.getTargetCleanupSummary()));
+        return summary;
+    }
 
     private JobSummary toSummary(MigrationJob job, List<MigrationItem> items,
         boolean abortedAnnotatedResidue) {

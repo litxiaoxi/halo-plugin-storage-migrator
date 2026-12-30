@@ -304,8 +304,7 @@ class JobQueryServiceTest {
         when(lockService.findLock()).thenReturn(Mono.just(Optional.of(lock("job-1",
             LockPurpose.MIGRATION))));
         when(client.fetch(MigrationJob.class, "job-1")).thenReturn(Mono.just(lockedJob));
-        when(extensionOps.listItems("job-1")).thenReturn(Mono.just(List.of(
-            item("item-a", "old-1", UploadState.PENDING))));
+        lockedJob.ensureStatus().setAttachmentCount(1);
         var active = service.activeJob().block();
         assertThat(active.isActive()).isTrue();
         assertThat(active.getLock().getActiveJobName()).isEqualTo("job-1");
@@ -386,10 +385,8 @@ class JobQueryServiceTest {
     @Test
     void detailWithoutListsFallsBackToFullPathForLegacyStatus() {
         var job = job("job-1", JobPhase.RUNNING, Instant.parse("2026-01-01T00:00:00Z"));
+        job.ensureStatus().setAttachmentCount(1);
         when(client.fetch(MigrationJob.class, "job-1")).thenReturn(Mono.just(job));
-        when(extensionOps.listItems("job-1")).thenReturn(Mono.just(List.of(
-            item("item-a", "old-1", UploadState.PENDING))));
-        when(extensionOps.listRewriteItems("job-1")).thenReturn(Mono.just(List.of()));
 
         var detail = service.detail("job-1", false).block();
 
@@ -397,7 +394,7 @@ class JobQueryServiceTest {
         assertThat(detail.getAttachmentCount()).isEqualTo(1);
         assertThat(detail.getItems()).isEmpty();
         assertThat(detail.getRewriteItems()).isEmpty();
-        verify(extensionOps).listItems("job-1");
+        verify(extensionOps, never()).listItems("job-1");
         verify(urlService, never()).listAllAttachments();
     }
 
@@ -427,19 +424,15 @@ class JobQueryServiceTest {
         status.setRollbackConflictCount(0);
         status.setExcludedRewriteCount(0);
         status.setOldAttachmentCleanupSummary(Map.of("DELETED", 1));
-        status.setTargetCleanupSummary(Map.of("CLEANED", 1));
+        status.setTargetCleanupSummary(Map.of("RETAINED_REFERENCED", 1));
         when(client.fetch(MigrationJob.class, "job-1")).thenReturn(Mono.just(job));
-        var retained = item("item-a", "old-1", UploadState.TRANSFERRED);
-        retained.getStatus().setTargetCleanupState(TargetCleanupState.RETAINED_REFERENCED);
-        when(extensionOps.listItems("job-1")).thenReturn(Mono.just(List.of(retained)));
-        when(extensionOps.listRewriteItems("job-1")).thenReturn(Mono.just(List.of()));
 
         var detail = service.detail("job-1", false).block();
 
         assertThat(detail).isNotNull();
         assertThat(detail.isHasRetainedReferenced()).isTrue();
         assertThat(detail.getTargetCleanupSummary()).containsEntry("RETAINED_REFERENCED", 1);
-        verify(extensionOps).listItems("job-1");
+        verify(extensionOps, never()).listItems("job-1");
     }
 
     @Test
@@ -448,6 +441,14 @@ class JobQueryServiceTest {
         var job = job("job-1", JobPhase.PARTIALLY_FAILED, created);
         job.ensureSpec().setAttachmentNames(List.of("old-3", "old-2", "old-1"));
         when(client.fetch(MigrationJob.class, "job-1")).thenReturn(Mono.just(job));
+        when(extensionOps.pageItems("job-1", "FAILED", 0, 1))
+            .thenReturn(Mono.just(new run.halo.app.extension.ListResult<>(1, 1, 2,
+                List.of(item("item-3", "old-3", UploadState.FAILED)))));
+        when(extensionOps.pageItems("job-1", null, 0, 20))
+            .thenReturn(Mono.just(new run.halo.app.extension.ListResult<>(1, 20, 3,
+                List.of(item("item-3", "old-3", UploadState.FAILED),
+                    item("item-2", "old-2", UploadState.FAILED),
+                    item("item-1", "old-1", UploadState.TRANSFERRED)))));
         when(extensionOps.listItems("job-1")).thenReturn(Mono.just(List.of(
             item("item-1", "old-1", UploadState.TRANSFERRED),
             item("item-2", "old-2", UploadState.FAILED),
@@ -492,10 +493,14 @@ class JobQueryServiceTest {
         var job = job("job-1", JobPhase.ROLLBACK_AWAITING_CONFLICT,
             Instant.parse("2026-01-01T00:00:00Z"));
         when(client.fetch(MigrationJob.class, "job-1")).thenReturn(Mono.just(job));
-        when(extensionOps.listRewriteItems("job-1")).thenReturn(Mono.just(List.of(
-            rewriteItem("rewrite-1", RewriteItemState.ROLLBACK_CONFLICT, "/spec/cover"),
-            rewriteItem("rewrite-2", RewriteItemState.REWRITTEN, "/spec/cover"),
-            rewriteItem("rewrite-3", RewriteItemState.ROLLBACK_CONFLICT, "/spec/raw"))));
+        when(extensionOps.pageRewriteItems("job-1", "ROLLBACK_CONFLICT", 0, 1))
+            .thenReturn(Mono.just(new run.halo.app.extension.ListResult<>(1, 1, 2,
+                List.of(rewriteItem("rewrite-1", RewriteItemState.ROLLBACK_CONFLICT,
+                    "/spec/cover")))));
+        when(extensionOps.pageRewriteItems("job-1", "ROLLBACK_CONFLICT", 1, 1))
+            .thenReturn(Mono.just(new run.halo.app.extension.ListResult<>(2, 1, 2,
+                List.of(rewriteItem("rewrite-3", RewriteItemState.ROLLBACK_CONFLICT,
+                    "/spec/raw")))));
 
         var conflicts = service.listRewriteItems("job-1", "ROLLBACK_CONFLICT",
             new PageParams(1, 1)).block();

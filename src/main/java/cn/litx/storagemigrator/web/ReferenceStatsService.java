@@ -5,6 +5,7 @@ import cn.litx.storagemigrator.model.RecordRef;
 import cn.litx.storagemigrator.scan.AttachmentLineageService;
 import cn.litx.storagemigrator.scan.AttachmentUrlService;
 import cn.litx.storagemigrator.scan.RecordScanner;
+import cn.litx.storagemigrator.scan.ReferenceScanService;
 import cn.litx.storagemigrator.scan.ScanOutcome;
 import cn.litx.storagemigrator.support.Digests;
 import cn.litx.storagemigrator.web.dto.ModelRecordCount;
@@ -13,6 +14,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -30,47 +32,86 @@ import run.halo.app.core.extension.attachment.Attachment;
 @RequiredArgsConstructor
 public class ReferenceStatsService {
 
-    public static final Duration CACHE_TTL = Duration.ofSeconds(30);
+    public static final Duration CACHE_TTL = Duration.ofMinutes(10);
+
+    /** Upper bound for one user-triggered statistics scan. */
+    public static final Duration SCAN_TIMEOUT = Duration.ofSeconds(60);
+
+    private static final int MAX_CACHE_ENTRIES = 32;
+
+    private static final int SCAN_PAGE_SIZE = 100;
 
     private final RecordScanner recordScanner;
     private final AttachmentLineageService lineageService;
     private final AttachmentUrlService urlService;
     private final Map<String, CachedStats> cache = new ConcurrentHashMap<>();
+    private final Map<String, Mono<Map<String, ReferenceStats>>> inFlight =
+        new ConcurrentHashMap<>();
 
     public Mono<Map<String, ReferenceStats>> statsFor(List<Attachment> attachments,
         List<Attachment> allAttachments) {
+        return statsFor(attachments, allAttachments, false);
+    }
+
+    /**
+     * Computes statistics for the given attachments. Concurrent calls for the
+     * same URL set share one scan; {@code refresh} skips the result cache but
+     * still joins an ongoing scan.
+     */
+    public Mono<Map<String, ReferenceStats>> statsFor(List<Attachment> attachments,
+        List<Attachment> allAttachments, boolean refresh) {
         if (attachments == null || attachments.isEmpty()) {
             return Mono.just(Map.of());
         }
         return lineageService.buildCatalog(attachments, allAttachments)
             .flatMap(catalog -> {
                 var urlsByAttachment = catalog.effectiveUrlsByAttachment();
-                var signature = signature(urlsByAttachment);
-                var cached = cache.get(signature);
-                if (cached != null && cached.expiresAt().isAfter(Instant.now())) {
-                    return Mono.just(cached.stats());
-                }
-                var matcher = UrlMatcher.of(
-                    new cn.litx.storagemigrator.match.UrlPatternBuilder(urlService.siteOrigin())
-                        .build(urlsByAttachment));
-                var names = new java.util.LinkedHashSet<String>(urlsByAttachment.keySet());
+                var names = new LinkedHashSet<String>(urlsByAttachment.keySet());
                 for (var attachment : attachments) {
                     if (attachment.getMetadata() != null) {
                         names.add(attachment.getMetadata().getName());
                     }
                 }
-                if (matcher.isEmpty()) {
-                    var empty = aggregate(java.util.List.of(), names);
-                    remember(signature, empty);
-                    return Mono.just(empty);
+                var signature = signature(urlService.siteOrigin(), urlsByAttachment, names);
+                if (!refresh) {
+                    var cached = cache.get(signature);
+                    if (cached != null && cached.expiresAt().isAfter(Instant.now())) {
+                        return Mono.just(cached.stats());
+                    }
                 }
-                return recordScanner.scan(matcher)
-                    .collectList()
-                    .map(outcomes -> {
-                        var stats = aggregate(outcomes, names);
-                        remember(signature, stats);
-                        return stats;
-                    });
+                var shared = inFlight.get(signature);
+                if (shared != null) {
+                    return shared;
+                }
+                var matcher = UrlMatcher.of(
+                    new cn.litx.storagemigrator.match.UrlPatternBuilder(urlService.siteOrigin())
+                        .build(urlsByAttachment));
+                Mono<Map<String, ReferenceStats>> scan = matcher.isEmpty()
+                    ? Mono.just(aggregate(List.of(), names))
+                    : recordScanner.scanPaged(matcher, SCAN_PAGE_SIZE)
+                        .collectList()
+                        .map(outcomes -> {
+                            var errors = outcomes.stream()
+                                .filter(ScanOutcome::failed)
+                                .map(ScanOutcome::record)
+                                .toList();
+                            if (!errors.isEmpty()) {
+                                throw ReferenceScanService.scanFailed(
+                                    new ReferenceScanService.ScanResult(List.of(), errors,
+                                        java.util.Set.of()));
+                            }
+                            return aggregate(outcomes, names);
+                        })
+                        .timeout(SCAN_TIMEOUT);
+                var created = scan
+                    .doOnNext(stats -> remember(signature, stats))
+                    .cache();
+                var existing = inFlight.putIfAbsent(signature, created);
+                if (existing != null) {
+                    return existing;
+                }
+                return created
+                    .doFinally(signal -> inFlight.remove(signature, created));
             });
     }
 
@@ -118,14 +159,30 @@ public class ReferenceStatsService {
     private void remember(String signature, Map<String, ReferenceStats> stats) {
         Instant now = Instant.now();
         cache.entrySet().removeIf(entry -> !entry.getValue().expiresAt().isAfter(now));
+        while (cache.size() >= MAX_CACHE_ENTRIES) {
+            var oldest = cache.entrySet().stream()
+                .min(java.util.Comparator.comparing(entry -> entry.getValue().expiresAt()))
+                .orElse(null);
+            if (oldest == null) {
+                break;
+            }
+            cache.remove(oldest.getKey(), oldest.getValue());
+        }
         cache.put(signature, new CachedStats(now.plus(CACHE_TTL), Map.copyOf(stats)));
+        cache.entrySet().removeIf(entry -> !entry.getValue().expiresAt().isAfter(now));
     }
 
-    private static String signature(Map<String, List<String>> urlsByAttachment) {
+    private static String signature(java.util.Optional<java.net.URI> origin,
+        Map<String, List<String>> urlsByAttachment, Iterable<String> attachmentNames) {
         var builder = new StringBuilder();
+        builder.append(origin.map(Object::toString).orElse("")).append('\n');
         for (var entry : urlsByAttachment.entrySet()) {
             builder.append(entry.getKey()).append('=');
             builder.append(String.join("|", entry.getValue())).append('\n');
+        }
+        builder.append("--names--\n");
+        for (var name : attachmentNames) {
+            builder.append(name).append('\n');
         }
         return Digests.sha256Hex(builder.toString());
     }

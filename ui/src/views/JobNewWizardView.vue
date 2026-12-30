@@ -113,6 +113,8 @@ const mediaType = ref("");
 const groupName = ref("");
 const referenceStatsLoading = ref(false);
 const referenceStatsError = ref(false);
+const referenceStatsAttempted = ref<string[]>([]);
+const referenceStatsTotal = ref<number | null>(null);
 let attachmentSeq = 0;
 let referenceStatsSeq = 0;
 
@@ -126,6 +128,8 @@ function resetAttachmentList() {
   attachmentsLoading.value = false;
   referenceStatsLoading.value = false;
   referenceStatsError.value = false;
+  referenceStatsAttempted.value = [];
+  referenceStatsTotal.value = null;
 }
 
 async function fetchReferenceStats(listRequestId: number, names: string[]) {
@@ -135,6 +139,8 @@ async function fetchReferenceStats(listRequestId: number, names: string[]) {
     referenceStatsError.value = false;
     return;
   }
+  referenceStatsAttempted.value = [...names];
+  referenceStatsTotal.value = null;
   referenceStatsLoading.value = true;
   referenceStatsError.value = false;
   try {
@@ -145,10 +151,12 @@ async function fetchReferenceStats(listRequestId: number, names: string[]) {
     const byName = stats ?? {};
     // Missing entries (e.g. an attachment deleted between listing and stats)
     // must not render as zero references; mark them unavailable instead.
-    const incomplete = attachments.value.some(
-      (item) => !byName[item.name]
-    );
+    const incomplete = names.some((name) => !byName[name]);
     referenceStatsError.value = incomplete;
+    referenceStatsTotal.value = names.reduce(
+      (sum, name) => sum + (byName[name]?.referencedRecordCount ?? 0),
+      0
+    );
     if (Object.keys(byName).length > 0) {
       attachments.value = attachments.value.map((item) =>
         byName[item.name] ? { ...item, referenceStats: byName[item.name] } : item
@@ -172,6 +180,9 @@ async function fetchAttachments() {
     return;
   }
   const requestId = ++attachmentSeq;
+  referenceStatsAttempted.value = [];
+  referenceStatsError.value = false;
+  referenceStatsTotal.value = null;
   attachmentsLoading.value = true;
   attachmentsError.value = null;
   try {
@@ -195,7 +206,7 @@ async function fetchAttachments() {
     attachmentSizes.value = nextSizes;
     attachmentsLoaded.value = true;
     attachmentsError.value = null;
-    void fetchReferenceStats(requestId, attachments.value.map((item) => item.name));
+    referenceStatsError.value = false;
   } catch (error) {
     if (requestId !== attachmentSeq) return;
     attachmentsError.value = normalizeApiError(error, "附件列表加载失败");
@@ -303,6 +314,11 @@ function retryAttachments() {
 
 function onSelectionUpdate(value: string[]) {
   selectedNames.value = [...new Set(value)];
+}
+
+function handleReferenceStats() {
+  // Stats are for every selected attachment, including those on other pages.
+  void fetchReferenceStats(attachmentSeq, [...selectedNames.value]);
 }
 
 function onTargetUpdate(value: string) {
@@ -675,6 +691,8 @@ onMounted(() => {
             :loaded="attachmentsLoaded"
             :reference-stats-loading="referenceStatsLoading"
             :reference-stats-error="referenceStatsError"
+            :reference-stats-attempted="referenceStatsAttempted"
+            :reference-stats-total="referenceStatsTotal"
             :error="attachmentsError"
             :keyword="keyword"
             :media-type="mediaType"
@@ -686,6 +704,7 @@ onMounted(() => {
             @update:source-policy-name="handleSourceChange"
             @update:selected-names="onSelectionUpdate"
             @select-all-policy="handleSelectAllPolicy"
+            @stats="handleReferenceStats"
             @search="handleSearch"
             @page-change="handleAttachmentsPageChange"
             @retry-policies="loadPolicies"

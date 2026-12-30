@@ -251,7 +251,9 @@ public class JobCreationService {
 
     private Mono<Void> createItems(String jobName, MigrationSelectionService.Selection selection) {
         return Flux.fromIterable(selection.attachments())
-            .map(attachment -> buildItem(jobName, selection, attachment))
+            .index()
+            .map(tuple -> buildItem(jobName, selection, tuple.getT2(),
+                Math.toIntExact(tuple.getT1())))
             .collectList()
             .flatMap(items -> {
                 var failed = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -299,10 +301,11 @@ public class JobCreationService {
     }
 
     private MigrationItem buildItem(String jobName, MigrationSelectionService.Selection selection,
-        run.halo.app.core.extension.attachment.Attachment attachment) {
+        run.halo.app.core.extension.attachment.Attachment attachment, int index) {
         var item = new MigrationItem();
         var metadata = new Metadata();
-        metadata.setName(Ids.named("item"));
+        // The zero-padded suffix keeps selection order when items are paged by name.
+        metadata.setName(jobName + "-i" + String.format("%06d", index + 1));
         item.setMetadata(metadata);
         var spec = item.ensureSpec();
         spec.setJobName(jobName);

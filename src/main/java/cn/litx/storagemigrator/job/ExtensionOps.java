@@ -95,6 +95,44 @@ public class ExtensionOps {
             .collectList();
     }
 
+    /**
+     * One database page of migration items for a job, optionally filtered by
+     * upload state. Names of newly created items encode selection order, so
+     * ordering by name keeps the original order without reading the whole job.
+     */
+    public Mono<run.halo.app.extension.ListResult<MigrationItem>> pageItems(String jobName,
+        String uploadState, int page, int size) {
+        if (Texts.isBlank(jobName)) {
+            return Mono.just(run.halo.app.extension.ListResult.emptyResult());
+        }
+        var options = itemOptions(jobName, uploadState);
+        return client.listBy(MigrationItem.class, options,
+            run.halo.app.extension.PageRequestImpl.of(page + 1, size, BY_NAME));
+    }
+
+    /** One database page of rewrite items for a job, optionally filtered by state. */
+    public Mono<run.halo.app.extension.ListResult<RewriteItem>> pageRewriteItems(
+        String jobName, String state, int page, int size) {
+        if (Texts.isBlank(jobName)) {
+            return Mono.just(run.halo.app.extension.ListResult.emptyResult());
+        }
+        var condition = Texts.isBlank(state)
+            ? Queries.equal("spec.jobName", jobName)
+            : Queries.and(Queries.equal("spec.jobName", jobName),
+                Queries.equal("status.state", state));
+        var options = ListOptions.builder().fieldQuery(condition).build();
+        return client.listBy(RewriteItem.class, options,
+            run.halo.app.extension.PageRequestImpl.of(page + 1, size, BY_NAME));
+    }
+
+    private static ListOptions itemOptions(String jobName, String uploadState) {
+        var condition = Texts.isBlank(uploadState)
+            ? Queries.equal("spec.jobName", jobName)
+            : Queries.and(Queries.equal("spec.jobName", jobName),
+                Queries.equal("status.uploadState", uploadState));
+        return ListOptions.builder().fieldQuery(condition).build();
+    }
+
     /** Lists all migration jobs ordered by name. */
     public Mono<List<MigrationJob>> listJobs() {
         return client.listAll(MigrationJob.class, ListOptions.builder().build(), BY_NAME)

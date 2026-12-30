@@ -42,6 +42,8 @@ const props = defineProps<{
   loaded: boolean;
   referenceStatsLoading?: boolean;
   referenceStatsError?: boolean;
+  referenceStatsAttempted?: string[];
+  referenceStatsTotal?: number | null;
   error: MigrationApiError | null;
   keyword: string;
   mediaType: string;
@@ -56,6 +58,7 @@ const emit = defineEmits<{
   (e: "update:source-policy-name", value: string): void;
   (e: "update:selected-names", value: string[]): void;
   (e: "select-all-policy"): void;
+  (e: "stats"): void;
   (
     e: "search",
     payload: { keyword: string; mediaType: string; groupName: string }
@@ -330,6 +333,23 @@ function byModelText(item: AttachmentSummary): string {
           <VButton
             v-if="selectedNames.length > 0"
             size="sm"
+            :loading="props.referenceStatsLoading"
+            :disabled="props.referenceStatsLoading"
+            data-testid="reference-stats"
+            @click="emit('stats')"
+          >
+            统计引用
+          </VButton>
+          <span
+            v-if="!props.referenceStatsLoading && props.referenceStatsTotal != null"
+            class="text-xs text-foreground-secondary"
+            data-testid="reference-stats-total"
+          >
+            共统计到 <strong class="text-foreground">{{ props.referenceStatsTotal }}</strong> 条引用
+          </span>
+          <VButton
+            v-if="selectedNames.length > 0"
+            size="sm"
             variant="ghost"
             data-testid="clear-selection"
             @click="clearSelection"
@@ -441,6 +461,15 @@ function byModelText(item: AttachmentSummary): string {
                   : `选择该存储策略下的全部附件（${total}）`
               }}
             </VButton>
+            <VButton
+              size="sm"
+              variant="ghost"
+              :disabled="selectingAll || selectedNames.length === 0"
+              data-testid="clear-all-selection"
+              @click="clearSelection"
+            >
+              取消选择所有附件
+            </VButton>
           </div>
           <span class="text-xs text-foreground-muted">共 {{ total }} 个附件</span>
         </div>
@@ -505,16 +534,26 @@ function byModelText(item: AttachmentSummary): string {
                 </div>
                 <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-foreground-secondary">
                   <span class="sm-mono text-foreground-muted">{{ item.name }}</span>
-                  <span v-if="props.referenceStatsLoading && !item.referenceStats">
+                  <span
+                    v-if="
+                      props.referenceStatsLoading &&
+                      props.referenceStatsAttempted?.includes(item.name) &&
+                      !item.referenceStats
+                    "
+                  >
                     引用统计中…
                   </span>
                   <span
-                    v-else-if="props.referenceStatsError && !item.referenceStats"
+                    v-else-if="
+                      props.referenceStatsError &&
+                      props.referenceStatsAttempted?.includes(item.name) &&
+                      !item.referenceStats
+                    "
                     class="text-foreground-muted"
                   >
                     引用统计不可用
                   </span>
-                  <span v-else>
+                  <span v-else-if="item.referenceStats">
                     引用 {{ referenceCount(item) }} 条记录<span v-if="byModelText(item)"
                       >（{{ byModelText(item) }}）</span
                     >
