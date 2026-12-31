@@ -54,7 +54,7 @@
    ./gradlew build
    ```
 
-   产物位于 `build/libs/storage-migrator-1.0.1.jar`。
+   产物位于 `build/libs/storage-migrator-1.0.2.jar`。
 
 2. 在 Halo 控制台「插件」页上传该 JAR 并启用。
 3. 在「工具 → 存储策略迁移」进入插件页面（默认仅超级管理员可见）。
